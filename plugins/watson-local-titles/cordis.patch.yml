@@ -1,0 +1,11 @@
+- id: session-title-llm
+  disabled: true
+- insert:
+    - id: watson-local-titles
+      name: '@local/watson-local-titles'
+      config:
+        targetWords: 5
+        targetCjkCharacters: 10
+        maxInputBytes: 4096
+        maxOutputTokens: 4096
+        timeoutMs: 60000

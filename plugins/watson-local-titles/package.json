@@ -1,0 +1,19 @@
+{
+  "name": "@local/watson-local-titles",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Deterministic DSH session titles for the Watson single-slot provider.",
+  "engines": { "dsh": "0.2.2-rc.5" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-session-title": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-session-title-first-prompt-llm": "0.2.2-rc.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-session-title": { "optional": true },
+    "@deepseek-ai/dsh-session-title-first-prompt-llm": { "optional": true }
+  },
+  "exports": { ".": "./index.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
+  "files": ["index.js", "cordis.patch.yml", "README.md", "icon.svg", "locale/*.json"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}
