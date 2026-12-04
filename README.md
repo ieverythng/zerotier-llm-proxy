@@ -103,7 +103,10 @@ check, and **V** shows historical qualification evidence. See the
 Isolated route: `127.0.0.1:4141/v1` → Headroom `18083` → LiteLLM `18082` →
 llama.cpp `18081`. It supports OpenAI Chat Completions, not Responses; Headroom
 runs without the legacy shared memory store, and the existing Hermes/ZeroTier
-stack is not modified. Use `-NoUi` to start it noninteractively, `-Serve` to keep
+stack is not modified. For an explicitly authorized ZeroTier client, the separate
+[opt-in, single-peer inference relay](docs/watson-zerotier-relay.md) forwards only
+model listing and chat; the gateway and its control endpoints stay on loopback.
+Use `-NoUi` to start it noninteractively, `-Serve` to keep
 supervision in the foreground, or `-Direct` to diagnose without the proxies.
 The launcher refuses to start while a legacy llama listener occupies port 8080.
 
