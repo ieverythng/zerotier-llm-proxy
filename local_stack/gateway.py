@@ -402,6 +402,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 outcome, error_kind = ('failed' if accepted else 'rejected'), 'upstream_io'
             self.close_connection = True
         except Exception as exc:
+            if isinstance(exc, ConnectionAbortedError) and io_phase in {'client_body', 'client_write'}:
+                outcome, error_kind = 'cancelled', 'local_disconnect'
+                self.close_connection = True
+                return  # finally still releases admission and settles the request
             outcome = 'failed' if accepted else 'rejected'
             if isinstance(exc, StackError):
                 error_kind = 'upstream_http' if exc.status == 502 else 'busy' if exc.status == 409 else 'authorization' if exc.status in {401, 403} else 'stopping_or_unavailable' if exc.status == 503 and not accepted else 'validation' if not accepted else 'operation_error'

@@ -413,6 +413,25 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(flow['last']['error_kind'], 'upstream_io')
         self.assertNotIn('PRIVATE_UPSTREAM_ERROR', json.dumps(flow))
 
+    def test_upstream_abort_before_chat_headers_returns_sanitized_503(self):
+        self.opener.open.side_effect = ConnectionAbortedError(10053, 'private-upstream-detail')
+        status, body = self.request('POST', '/v1/chat/completions', {'model': 'saluki27b', 'messages': []})
+        self.assertEqual(status, 503)
+        self.assertNotIn('private-upstream-detail', json.dumps(body))
+        flow = self.request('GET', '/control/status', control=True)[1]['request_flow']
+        self.assertEqual(flow['last']['error_kind'], 'upstream_io')
+
+    def test_client_abort_during_chat_headers_never_retries_response(self):
+        from local_stack.gateway import GatewayHandler
+        with patch.object(GatewayHandler, 'end_headers', side_effect=ConnectionAbortedError(10053, 'client aborted')) as write_headers:
+            with self.assertRaises(http.client.RemoteDisconnected):
+                self.request('POST', '/v1/chat/completions', {'model': 'saluki27b', 'messages': []})
+        self.assertEqual(write_headers.call_count, 1)
+        flow = self.request('GET', '/control/status', control=True)[1]['request_flow']
+        self.assertEqual(flow['last']['error_kind'], 'local_disconnect')
+        self.assertEqual(flow['counters']['cancelled'], 1)
+        self.assertFalse(self.runtime.lock.locked())
+
     def test_observed_client_write_disconnect_is_local_cancel(self):
         from local_stack.gateway import GatewayHandler
         with patch('local_stack.benchmark.run_benchmark', return_value={'status': 'ok'}), patch.object(GatewayHandler, '_json', side_effect=BrokenPipeError('private-local-write')):
