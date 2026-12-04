@@ -1,0 +1,3 @@
+- insert:
+    - id: watson-dsh-observatory
+      name: '@local/watson-dsh-observatory'

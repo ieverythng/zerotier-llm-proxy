@@ -666,6 +666,17 @@ class LifecycleTerminalTests(unittest.TestCase):
         self.assertTrue(ui.call_args.kwargs["direct"])
         self.assertTrue(ui.call_args.kwargs["snapshot"])
 
+    def test_cli_attachment_uses_explicit_existing_state_directory(self):
+        from local_stack.__main__ import main
+        state_dir = self.registry.parent / 'canonical-state'
+        with patch('local_stack.tui.run', return_value=0) as ui:
+            self.assertEqual(main(['ui', '--snapshot', '--registry', str(self.registry), '--state-dir', str(state_dir)]), 0)
+        args = ui.call_args.kwargs
+        self.assertEqual(args['lifecycle'].state_dir, state_dir.resolve())
+        self.assertEqual(args['client'].state_dir, state_dir.resolve())
+        self.assertIs(args['client'], args['lifecycle'].client)
+        self.assertFalse(state_dir.exists())
+
     def test_stale_system_samples_are_not_labelled_live(self):
         from rich.console import Console
         output = io.StringIO()
@@ -877,6 +888,7 @@ class RequestFlowTests(unittest.TestCase):
         self.assertIn("~inferred", output)
         self.assertIn("in17", output)
         self.assertIn("end8", output)
+        self.assertIn("reject6", output)
 
     def test_direct_route_bypasses_proxy_boxes(self):
         state = self.state(route="direct")

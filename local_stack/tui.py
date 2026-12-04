@@ -546,7 +546,7 @@ def render_request_flow(state: ViewState, width: int, height: int | None = None,
         prefix = "OFFLINE " if not state.connected else "STALE " if flow and not view["fresh"] else ""
         route = "DIRECT " if view["route"] == "direct" else ""
         legend = "~inferred" if any(node["evidence"] == "inferred" for node in view["nodes"]) else "×bypass" if any(node["kind"] == "bypassed" for node in view["nodes"]) else "unknown" if any(node["evidence"] == "unknown" for node in view["nodes"]) else "observed"
-        return Text("FLOW " + prefix + route + "→".join(hops) + " | " + legend + " | in" + flow_count(counters.get("ingress")) + " run" + flow_count(counters.get("active")) + " end" + flow_count(counters.get("completed")) + " fail" + flow_count(counters.get("failed")), style="dim", no_wrap=True, overflow="ellipsis")
+        return Text("FLOW " + prefix + route + "→".join(hops) + " | " + legend + " | in" + flow_count(counters.get("ingress")) + " run" + flow_count(counters.get("active")) + " end" + flow_count(counters.get("completed")) + " fail" + flow_count(counters.get("failed")) + " reject" + flow_count(counters.get("rejected")), style="dim", no_wrap=True, overflow="ellipsis")
     row = Table.grid(expand=True, padding=0)
     for index in range(7):
         row.add_column(ratio=1 if index % 2 == 0 else None, width=None if index % 2 == 0 else 3)
@@ -704,7 +704,8 @@ def render_dashboard(state: ViewState, width: int = 110, height: int | None = No
     else:
         details.add_row("Add a GGUF", Text("Press A to register a model using an approved architecture profile."))
 
-    activity = state.action or ("Active work — changes are refused, never scheduled" if state.status.get("busy") else "Choose model/context, then Enter to start or attach")
+    idle_hint = "H returns to model selection · Z changes the time window" if state.show_resource_charts else "Choose model/context, then Enter to start or attach"
+    activity = state.action or ("Active work — changes are refused, never scheduled" if state.status.get("busy") else idle_hint)
     scratch = state.scratch_advisory or {}
     scratch_timestamp = utc_timestamp(scratch.get("observed_at"))
     if (not state.action and not active and scratch.get("source") == "verified_scratch" and scratch_timestamp is not None
@@ -772,7 +773,7 @@ def render_dashboard(state: ViewState, width: int = 110, height: int | None = No
     benchmark_summary = benchmark_summary[-1:] if compact else benchmark_summary[:3] + (benchmark_summary[-1:] if len(benchmark_summary) > 3 else [])
     panels = [
         Panel(header, border_style="bright_cyan", padding=(0 if compact else 1, 1)),
-        *([] if state.show_resource_charts and height is not None and height < 24 else [resource_panel]),
+        *([] if state.show_resource_charts else [resource_panel]),
         render_request_flow(state, width, 24 if state.show_resource_charts else height, now),
         *([render_resource_history(state.resource_history, width, height, now=resource_now)] if state.show_resource_charts else content),
         *([Panel(Text("\n".join(benchmark_summary), no_wrap=compact, overflow="ellipsis"), title="[dim]BENCHMARK · MEASURED, NOT PREDICTED[/dim]", border_style="dim")] if not state.show_resource_charts and (not compact or width >= 110) else []),
