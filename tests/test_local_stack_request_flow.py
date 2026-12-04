@@ -46,6 +46,27 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(snapshot['last']['error_kind'], 'busy')
         self.assertEqual(snapshot['active'], [])
 
+    def test_recent_transport_outcomes_keep_admission_and_failure_distinct(self):
+        active = self.flow.begin('inference')
+        self.flow.describe(active, 'saluki27b', True)
+        self.flow.accept(active)
+        self.flow.stage(active, 'forward_wait')
+        refusal = self.flow.begin('inference')
+        self.flow.describe(refusal, 'saluki27b', True)
+        self.flow.finish(refusal, 'rejected', 'busy')
+        self.flow.finish(active, 'failed', 'upstream_io')
+        recent = self.flow.snapshot()['recent']
+        self.assertEqual([(r['outcome'], r['admitted'], r['last_stage']) for r in recent],
+                         [('rejected', False, 'validated'), ('failed', True, 'forward_wait')])
+        self.assertTrue(all(r['ended_at'] == '2026-11-24T00:00:00+00:00' for r in recent))
+        recent[0]['last_stage'] = 'edited'
+        self.assertEqual(self.flow.snapshot()['recent'][0]['last_stage'], 'validated')
+        for _ in range(40):
+            record = self.flow.begin('inference')
+            self.flow.finish(record, 'rejected', 'authorization')
+        self.assertEqual(len(self.flow.snapshot()['recent']), 24)
+        self.assertEqual(RequestFlow('fresh').snapshot()['recent'], [])
+
     def test_finish_is_idempotent_and_cancelled_is_local_only(self):
         request = self.flow.begin('inference')
         self.flow.accept(request)

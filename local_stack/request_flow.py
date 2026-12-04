@@ -7,6 +7,7 @@ comes only from authenticated metrics of a still-owned process.
 """
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -24,7 +25,7 @@ from .runtime import HTTP
 KINDS = {"inference", "benchmark"}
 STAGES = {"ingress", "validated", "load_or_validate", "forward_wait", "response_headers", "streaming", "first_content", "benchmark", "completed", "failed", "rejected", "cancelled"}
 OUTCOMES = {"completed", "failed", "rejected", "cancelled"}
-ERROR_KINDS = {None, "authorization", "validation", "busy", "stopping_or_unavailable", "upstream_http", "upstream_io", "operation_error", "local_disconnect", "internal"}
+ERROR_KINDS = {None, "authorization", "validation", "busy", "stopping_or_unavailable", "upstream_http", "upstream_io", "client_write_io", "operation_error", "local_disconnect", "internal"}
 
 
 def utc_now():
@@ -40,6 +41,7 @@ class RequestFlow:
         self.counters = {name: 0 for name in ("ingress", "accepted", "active", "completed", "failed", "rejected", "cancelled")}
         self.records = {}
         self.last = None
+        self.recent = deque(maxlen=24)
         self.sequence = 0
 
     def begin(self, kind):
@@ -114,6 +116,7 @@ class RequestFlow:
         with self.lock:
             if record["_finished"]:
                 return
+            prior = record['stage']
             self.stage(record, outcome)
             record["_finished"] = True
             self.counters[outcome] += 1
@@ -122,6 +125,7 @@ class RequestFlow:
             public = self._public(record)
             public.update(outcome=outcome, error_kind=error_kind, duration_ms=public["elapsed_ms"])
             self.last = public
+            self.recent.append({**public, 'last_stage': prior, 'admitted': record['_accepted'], 'ended_at': self.utc()})
             self.records.pop(record["id"], None)
 
     def snapshot(self, backend=None):
@@ -130,7 +134,7 @@ class RequestFlow:
             forwarded = any(record["kind"] == "inference" and record["stage"] in {"forward_wait", "response_headers", "streaming", "first_content"} for record in active)
             bypassed = self.direct or bool(active) and all(record['kind'] == 'benchmark' for record in active)
             proxy = {"state": "bypassed" if bypassed else "in_flight" if forwarded else "unknown", "source": "configured" if bypassed else "inferred" if forwarded else "unknown"}
-            return {"version": 1, "generation": self.generation, "route": "direct" if self.direct else "headroom_litellm", "counter_scope": "inference_and_benchmark_posts", "completion_scope": "gateway_transport_not_task_success", "observed_at": self.utc(), "counters": dict(self.counters), "active": active, "last": deepcopy(self.last), "nodes": {"gateway": {"state": "active" if self.counters["active"] else "idle", "source": "observed"}, "headroom": dict(proxy), "litellm": dict(proxy)}, "backend": deepcopy(backend or unknown_backend())}
+            return {"version": 1, "generation": self.generation, "route": "direct" if self.direct else "headroom_litellm", "counter_scope": "inference_and_benchmark_posts", "completion_scope": "gateway_transport_not_task_success", "observed_at": self.utc(), "counters": dict(self.counters), "active": active, "last": deepcopy(self.last), "recent": deepcopy(list(self.recent)), "nodes": {"gateway": {"state": "active" if self.counters["active"] else "idle", "source": "observed"}, "headroom": dict(proxy), "litellm": dict(proxy)}, "backend": deepcopy(backend or unknown_backend())}
 
 
 def unknown_backend():
