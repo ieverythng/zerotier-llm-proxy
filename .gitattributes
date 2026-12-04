@@ -1,6 +1,7 @@
 *.sh text eol=lf
 *.ps1 text eol=crlf
 *.md text
-docs/knowledge/vendor-qwen4-model-card.md -text
+# Verbatim upstream archive; preserve its original whitespace and byte hash.
+docs/knowledge/vendor-qwen4-model-card.md -text -whitespace
 *.toml text
 *.yaml text
