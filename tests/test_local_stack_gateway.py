@@ -327,6 +327,49 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(self.opener.open.call_args.kwargs['timeout'], 1200)
 
+    def test_nonstream_requery_distinguishes_body_bytes_from_http_completion(self):
+        payload = b'{"choices":[]}'
+        eof = threading.Event()
+        unblock = threading.Event()
+
+        class HeldResponse(FakeResponse):
+            def read1(self, count):
+                chunk = self.read(count)
+                if not chunk:
+                    eof.set()
+                    if not unblock.wait(5):
+                        raise TimeoutError('synthetic EOF gate')
+                return chunk
+
+        self.opener.open.side_effect = [HeldResponse(payload), FakeResponse(payload)]
+        path = '/v1/chat/completions'
+        request = {'model': 'saluki27b', 'messages': []}
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
+        try:
+            connection.request('POST', path, body=json.dumps(request), headers={
+                'Authorization': 'Bearer ' + self.inference_key, 'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertIsNone(response.getheader('Content-Length'))
+            self.assertEqual(response.read(len(payload)), payload)
+            self.assertTrue(eof.wait(2))
+            status, refusal = self.request('POST', path, request)
+            self.assertEqual(status, 409)
+            self.assertEqual(refusal['error']['message'],
+                             'A model operation or inference is already active; retry after it finishes.')
+            self.assertEqual(self.opener.open.call_count, 1)
+            unblock.set()
+            self.assertEqual(response.read(), b'')
+            self.assertEqual(self.request('POST', path, request), (200, {'choices': []}))
+            history = self.request('GET', '/control/status', control=True)[1]['request_flow']['recent']
+            grouped = {r['id']: (r['outcome'], r['admitted'], r['error_kind']) for r in history}
+            self.assertEqual(grouped, {'req-1': ('completed', True, None),
+                                       'req-2': ('rejected', False, 'busy'),
+                                       'req-3': ('completed', True, None)})
+        finally:
+            unblock.set()
+            connection.close()
+
     def test_request_flow_tracks_success_without_prompt_output_or_credentials(self):
         self.opener.open.return_value = FakeResponse(b'{"choices":[{"message":{"content":"PRIVATE_OUTPUT"}}]}')
         status, _ = self.request('POST', '/v1/chat/completions', {'model': 'saluki27b', 'messages': [{'role': 'user', 'content': 'PRIVATE_PROMPT'}]})
@@ -370,6 +413,25 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(flow['last']['error_kind'], 'upstream_io')
         self.assertNotIn('PRIVATE_UPSTREAM_ERROR', json.dumps(flow))
 
+    def test_upstream_abort_before_chat_headers_returns_sanitized_503(self):
+        self.opener.open.side_effect = ConnectionAbortedError(10053, 'private-upstream-detail')
+        status, body = self.request('POST', '/v1/chat/completions', {'model': 'saluki27b', 'messages': []})
+        self.assertEqual(status, 503)
+        self.assertNotIn('private-upstream-detail', json.dumps(body))
+        flow = self.request('GET', '/control/status', control=True)[1]['request_flow']
+        self.assertEqual(flow['last']['error_kind'], 'upstream_io')
+
+    def test_client_abort_during_chat_headers_never_retries_response(self):
+        from local_stack.gateway import GatewayHandler
+        with patch.object(GatewayHandler, 'end_headers', side_effect=ConnectionAbortedError(10053, 'client aborted')) as write_headers:
+            with self.assertRaises(http.client.RemoteDisconnected):
+                self.request('POST', '/v1/chat/completions', {'model': 'saluki27b', 'messages': []})
+        self.assertEqual(write_headers.call_count, 1)
+        flow = self.request('GET', '/control/status', control=True)[1]['request_flow']
+        self.assertEqual(flow['last']['error_kind'], 'local_disconnect')
+        self.assertEqual(flow['counters']['cancelled'], 1)
+        self.assertFalse(self.runtime.lock.locked())
+
     def test_observed_client_write_disconnect_is_local_cancel(self):
         from local_stack.gateway import GatewayHandler
         with patch('local_stack.benchmark.run_benchmark', return_value={'status': 'ok'}), patch.object(GatewayHandler, '_json', side_effect=BrokenPipeError('private-local-write')):
@@ -381,6 +443,36 @@ class GatewayTests(unittest.TestCase):
         flow = self.request('GET', '/control/status', control=True)[1]['request_flow']
         self.assertEqual(flow['counters']['cancelled'], 1)
         self.assertEqual(flow['last']['error_kind'], 'local_disconnect')
+        self.assertFalse(self.runtime.lock.locked())
+
+    def test_benchmark_result_write_failure_still_counts_as_accepted(self):
+        send_json = GatewayHandler._json
+
+        def fail_result_write(handler, status, result):
+            if handler.path == '/control/benchmark' and status == 200:
+                handler.send_response(200)
+                handler.send_header('Content-Type', 'application/json')
+                handler.send_header('Content-Length', '15')
+                handler.end_headers()
+                handler.wfile.write(b'{')
+                raise TimeoutError('synthetic response write timeout')
+            return send_json(handler, status, result)
+
+        with patch('local_stack.benchmark.run_benchmark', return_value={'status': 'ok'}), patch.object(GatewayHandler, '_json', fail_result_write):
+            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
+            try:
+                connection.request('POST', '/control/benchmark', body=json.dumps({'model': 'saluki27b'}), headers={
+                    'Authorization': 'Bearer ' + self.control_key, 'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                    response.read()
+                self.assertEqual(interrupted.exception.partial, b'{')  # No second HTTP response followed the 200.
+            finally:
+                connection.close()
+        flow = self.request('GET', '/control/status', control=True)[1]['request_flow']
+        self.assertEqual((flow['counters']['accepted'], flow['counters']['failed'], flow['counters']['rejected']), (1, 1, 0))
+        self.assertEqual(flow['last']['error_kind'], 'client_write_io')
         self.assertFalse(self.runtime.lock.locked())
 
     def test_full_stop_writes_generation_bound_intent_and_seals_admission(self):
@@ -423,6 +515,29 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body['status'], 'ok')
         self.assertFalse(self.runtime.lock.locked())
+
+    def test_benchmark_response_completion_allows_immediate_chat(self):
+        # The control response is length-framed. Park its handler *after* the
+        # body is written, so a real client can complete before it unwinds.
+        responded = threading.Event()
+        unwind = threading.Event()
+        send_json = GatewayHandler._json
+
+        def hold_handler(handler, status, result):
+            send_json(handler, status, result)
+            if handler.path == '/control/benchmark' and status == 200:
+                responded.set()
+                unwind.wait(5)
+
+        with patch('local_stack.benchmark.run_benchmark', return_value={'status': 'ok'}), patch.object(GatewayHandler, '_json', hold_handler):
+            try:
+                done, result = self.request('POST', '/control/benchmark', {'model': 'saluki27b'}, control=True)
+                self.assertEqual((done, result), (200, {'status': 'ok'}))
+                self.assertTrue(responded.wait(2))
+                status, _ = self.request('POST', '/v1/chat/completions', {'model': 'saluki27b', 'messages': []})
+                self.assertEqual(status, 200)
+            finally:
+                unwind.set()
 
     def test_benchmark_overlap_refused_without_running_worker(self):
         self.runtime.acquire('inference')

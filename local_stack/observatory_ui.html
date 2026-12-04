@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watson Observatory</title>
+<style>
+:root { color-scheme: dark; --bg:#101620; --panel:#192333; --line:#35465d; --text:#edf5fc; --muted:#b9c9dd; --accent:#80eed5; --warn:#ffd491; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:1rem/1.5 system-ui,sans-serif; }
+main { width:min(72rem, 100% - 2rem); margin:2rem auto; }
+h1,h2,h3,p { margin:.3rem 0 .7rem; }
+h1 { font-size:clamp(2rem, 5vw, 3.25rem); letter-spacing:-.04em; }
+h2 { font-size:1.26rem; }
+h3 { font-size:1rem; }
+header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem; margin-bottom:1.2rem; }
+section, form { padding:1.15rem; background:var(--panel); border:1px solid var(--line); border-radius:.85rem; margin-bottom:1rem; }
+.eyebrow { color:var(--accent); text-transform:uppercase; font-weight:700; font-size:.75rem; letter-spacing:.15em; }
+.muted, small { color:var(--muted); }
+.badge { display:inline-flex; align-items:center; gap:.45rem; color:var(--warn); border:1px solid currentColor; padding:.3rem .65rem; border-radius:2rem; white-space:nowrap; }
+.badge::before { content:''; width:.5rem; height:.5rem; border-radius:50%; background:currentColor; transition:transform 240ms ease-out; }
+.badge[data-live="true"] { color:var(--accent); }
+.badge[data-live="true"]::before { transform:scale(1.25); }
+.grid, .lanes, .readings { display:grid; gap:.75rem; grid-template-columns:repeat(auto-fit,minmax(min(100%, 12rem),1fr)); }
+.lane, .reading { padding:.65rem .8rem; border:1px solid var(--line); border-radius:.55rem; transition:border-color 240ms ease-out, background-color 240ms ease-out; }
+.lane[data-active="true"] { border-color:var(--accent); background:#203943; }
+.value { display:block; font-size:1.12rem; font-weight:650; font-variant-numeric:tabular-nums; }
+progress { display:block; width:100%; margin-top:.4rem; accent-color:var(--accent); }
+label { font-weight:650; }
+input, button, select { font:inherit; border:1px solid #6f859d; border-radius:.4rem; color:var(--text); padding:.38rem .55rem; background:var(--bg); max-width:100%; }
+button { cursor:pointer; }
+:focus-visible { outline:3px solid var(--accent); outline-offset:3px; }
+.filters, .key-entry { display:flex; align-items:center; flex-wrap:wrap; gap:.65rem; margin:.6rem 0; }
+.scroll { overflow:auto; }
+table { width:100%; border-collapse:collapse; text-align:left; font-variant-numeric:tabular-nums; }
+caption { text-align:left; font-weight:700; padding:.45rem 0; }
+th, td { padding:.43rem .65rem; border-bottom:1px solid var(--line); }
+th:first-child, td:first-child { padding-left:0; }
+#dashboard[data-stale="true"] .lane { border-color:var(--line); background:transparent; }
+[hidden] { display:none !important; }
+@media (prefers-reduced-motion:reduce) { *, *::before { transition:none !important; animation:none !important; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><p class="eyebrow">Read-only · local loopback</p><h1>Watson Observatory</h1><p class="muted">Watson Local models, resources and gateway transport activity.</p></div>
+  <span class="badge" id="connection" role="status">Locked</span>
+</header>
+<form id="unlock" autocomplete="off">
+  <label for="view-key">View key from the launch terminal</label>
+  <div class="key-entry"><input id="view-key" type="password" autocomplete="off" required maxlength="67" spellcheck="false" placeholder="wo_…"><button type="submit">View status</button></div>
+  <small>Paste the key printed by the viewer in your private terminal. Do not use a Watson control or inference credential. Reloading locks this tab; restarting the viewer generates a new key.</small>
+</form>
+<noscript><p>JavaScript is required to authorize and refresh this read-only view.</p></noscript>
+<div id="dashboard" hidden>
+  <section aria-labelledby="route-heading">
+    <h2 id="route-heading">Serving route &amp; resident model</h2>
+    <p id="model" class="value"></p><p id="route" class="muted"></p>
+    <div class="lanes">
+      <div class="lane" id="gateway-lane"><h3>Gateway</h3><span></span></div>
+      <div class="lane" id="headroom-lane"><h3>Headroom</h3><span></span></div>
+      <div class="lane" id="litellm-lane"><h3>LiteLLM</h3><span></span></div>
+      <div class="lane" id="backend-lane"><h3>llama.cpp</h3><span></span></div>
+    </div>
+    <small>Proxy states are inferred or configured, not individual spans. Backend metrics describe the whole process, not a particular request.</small>
+  </section>
+  <section aria-labelledby="resources-heading">
+    <h2 id="resources-heading">System resources</h2><p id="resources-time" class="muted"></p>
+    <div id="readings" class="readings"></div>
+  </section>
+  <section aria-labelledby="requests-heading">
+    <h2 id="requests-heading">Request state</h2><p id="counters" class="muted"></p>
+    <div class="filters">
+      <label for="kind-filter">Kind</label><select id="kind-filter"><option value="">All</option><option value="inference">Inference</option><option value="benchmark">Benchmark</option></select>
+      <label for="outcome-filter">Recent outcome</label><select id="outcome-filter"><option value="">All</option><option value="rejected">Rejected</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option><option value="completed">Completed</option></select>
+    </div>
+    <div class="scroll"><table><caption>Admitted and still active</caption><thead><tr><th scope="col">Kind</th><th scope="col">Model</th><th scope="col">Gateway stage</th><th scope="col">Elapsed</th><th scope="col">First text observed</th></tr></thead><tbody id="active"></tbody></table></div>
+    <div class="scroll"><table><caption>Recent gateway outcomes · newest first</caption><thead><tr><th scope="col">Ended (UTC)</th><th scope="col">Kind</th><th scope="col">Model</th><th scope="col">Outcome</th><th scope="col">Admitted</th><th scope="col">Last stage</th><th scope="col">Reason class</th><th scope="col">Duration</th></tr></thead><tbody id="recent"></tbody></table></div>
+    <small>Completion describes gateway transport, not task success. A cancellation here does not establish backend cancellation.</small>
+  </section>
+  <section aria-labelledby="inventory-heading">
+    <h2 id="inventory-heading">Model inventory</h2>
+    <div class="scroll"><table><caption>Registered profiles, not necessarily resident</caption><thead><tr><th scope="col">Model ID</th><th scope="col">Configured context</th><th scope="col">Profile context verified</th></tr></thead><tbody id="models"></tbody></table></div>
+  </section>
+</div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const integers = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
+const decimals = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
+const localTime = value => value ? new Date(value).toISOString().slice(11, 19) + ' UTC' : 'time unavailable';
+const dateTime = value => value ? new Date(value).toISOString().slice(0, 19).replace('T', ' ') : '—';
+const label = value => value?.replaceAll('_', ' ') ?? 'unknown';
+const count = value => value == null ? '—' : integers.format(value);
+const yesNo = value => value == null ? 'unknown' : value ? 'yes' : 'no';
+const duration = value => value == null ? '—' : `${decimals.format(value / 1000)} s`;
+let key = '', latest = null, lastRead = 0, pending = false, timer;
+
+function write(node, value) { if (node.textContent !== value) node.textContent = value; }
+
+function connection(text, live = false) {
+  write($('connection'), text);
+  $('connection').dataset.live = String(live);
+  $('dashboard').dataset.stale = String(!live);
+}
+
+function table(id, rows, blank, columns) {
+  const body = $(id);
+  const signature = JSON.stringify([rows, blank]);
+  if (body.dataset.rendered === signature) return;
+  body.dataset.rendered = signature;
+  const contents = document.createDocumentFragment();
+  for (const row of rows.length ? rows : [[blank]]) {
+    const tr = contents.appendChild(document.createElement('tr'));
+    for (const value of row) {
+      const td = tr.appendChild(document.createElement('td'));
+      if (!rows.length) td.colSpan = columns;
+      td.textContent = value;
+    }
+  }
+  body.replaceChildren(contents);
+}
+
+function lane(name, text, active) {
+  const node = $(`${name}-lane`);
+  node.dataset.active = String(Boolean(active));
+  write(node.querySelector('span'), text);
+}
+
+const specs = [['CPU', '%', 'cpu_utilization_percent'], ['GPU', '%', 'gpu_utilization_percent'],
+  ['Available RAM', ' GiB', 'available_ram_gib', 'total_ram_gib'], ['Free VRAM', ' MiB', 'free_vram_mib', 'total_vram_mib']];
+const readings = specs.map(([name, unit, field, total]) => {
+  const cell = $('readings').appendChild(document.createElement('div'));
+  cell.className = 'reading';
+  cell.appendChild(document.createElement('h3')).textContent = name;
+  const amount = cell.appendChild(document.createElement('span'));
+  amount.className = 'value';
+  const bar = cell.appendChild(document.createElement('progress'));
+  bar.max = 100;
+  bar.setAttribute('aria-label', name + (total ? ' percent of capacity' : ' utilization'));
+  return {unit, field, total, amount, bar};
+});
+
+function render() {
+  if (!latest) return;
+  const {request_flow: flow, resources: r} = latest;
+  const age = value => value ? Date.now() - Date.parse(value) : Infinity;
+  const historical = $('dashboard').dataset.stale === 'true';
+  const flowOld = !flow || historical || age(flow.observed_at) > 5000;
+  const sampleOld = latest.resources_stale || historical || age(latest.resources_sampled_at) > 5000;
+  const backend = flow?.backend;
+  const backendOld = flowOld || backend?.stale || age(backend?.observed_at) > 5000;
+  const model = latest.active_model ? `${latest.active_model} · ${count(latest.context)} context tokens` : 'No resident model reported';
+  const lease = latest.busy === true ? `busy (${label(latest.operation)})` : latest.busy === false ? 'not held' : 'unknown';
+  write($('model'), `${model} · lease ${lease}${historical ? ' · stale' : ''}`);
+  write($('route'), `Configured route: ${label(flow?.route)} · Admission: ${label(latest.admission_state)}`);
+  for (const name of ['gateway', 'headroom', 'litellm']) {
+    const node = flow?.nodes[name];
+    const evidence = node?.source === 'unknown' ? 'unknown' : `${label(node?.state)} · ${label(node?.source)}`;
+    lane(name, node ? evidence + (flowOld ? ' · stale' : '') : 'unavailable',
+      !flowOld && ['active', 'in_flight'].includes(node?.state));
+  }
+  const sampled = backend?.observed_at;
+  const backendInfo = sampled ? `${label(backend.state)} · ${backendOld ? 'stale' : 'observed'} process metrics · ${localTime(sampled)}${!backendOld && backend.processing != null ? ` · ${count(backend.processing)} processing` : ''}` : 'process metrics unavailable';
+  lane('backend', backendInfo, !backendOld && backend?.state === 'processing');
+  write($('resources-time'), latest.resources_sampled_at ? `${sampleOld ? 'Stale' : 'Observed'} system sample · ${localTime(latest.resources_sampled_at)}${r.cpu_interval_seconds == null ? '' : ` · CPU interval ${decimals.format(r.cpu_interval_seconds)} s`}` : 'System sample unavailable');
+  for (const {unit, field, total, amount, bar} of readings) {
+    const value = r[field], capacity = r[total];
+    write(amount, value == null ? 'Unavailable' : `${decimals.format(value)}${unit}${capacity > 0 ? ` / ${decimals.format(capacity)}${unit}` : ''}`);
+    const percent = total ? (capacity > 0 && value <= capacity ? value * 100 / capacity : null) : value;
+    bar.hidden = sampleOld || percent == null || value == null;
+    if (!bar.hidden) bar.value = percent;
+  }
+  const c = flow?.counters;
+  write($('counters'), c ? `Gateway generation · ${flowOld ? 'stale' : 'observed'} at ${localTime(flow.observed_at)} · ${count(c.ingress)} received · ${count(c.accepted)} admitted · ${count(c.active)} active · ${count(c.rejected)} rejected · ${count(c.failed)} failed · ${count(c.cancelled)} cancelled · ${count(c.completed)} completed` : 'Request flow unavailable from this gateway.');
+  const kind = $('kind-filter').value, outcome = $('outcome-filter').value;
+  const matches = row => !kind || row.kind === kind;
+  const active = flow?.active.filter(matches) ?? [];
+  const recent = flow?.recent.filter(row => matches(row) && (!outcome || row.outcome === outcome)).reverse() ?? [];
+  table('active', active.map(row => [label(row.kind), row.model ?? '—', label(row.stage), duration(row.elapsed_ms), duration(row.first_content_ms)]), flow ? 'No matching active records' : 'Unavailable', 5);
+  table('recent', recent.map(row => [dateTime(row.ended_at), label(row.kind), row.model ?? '—', label(row.outcome), yesNo(row.admitted), label(row.last_stage), row.error_kind ? label(row.error_kind) : '—', duration(row.duration_ms)]), flow ? 'No matching outcomes in this snapshot' : 'Unavailable', 8);
+  table('models', latest.models.map(row => [row.id, count(row.context), yesNo(row.context_verified)]), 'No model profiles reported', 3);
+}
+
+async function refresh() {
+  if (!key || pending || document.hidden) return;
+  pending = true;
+  try {
+    const response = await fetch('/snapshot', {headers: {'X-Watson-View-Key': key}, credentials: 'omit', cache: 'no-store', mode: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(4500)});
+    if (response.status === 401) {
+      key = ''; latest = null; $('dashboard').hidden = true; $('unlock').hidden = false;
+      connection('View key not accepted'); $('view-key').focus(); return;
+    }
+    if (!response.ok) throw new Error('Status unavailable');
+    latest = await response.json();
+    lastRead = performance.now();
+    $('dashboard').hidden = false;
+    $('unlock').hidden = true;
+    connection('Live gateway snapshot', true);
+  } catch {
+    connection(latest ? 'Gateway unavailable · last snapshot stale' : 'Gateway unavailable · retrying');
+  } finally {
+    pending = false;
+    render();
+    if (key && !document.hidden) timer = setTimeout(refresh, 1500);
+  }
+}
+
+$('unlock').addEventListener('submit', event => {
+  event.preventDefault();
+  if (pending) return;
+  const input = $('view-key');
+  key = input.value;
+  input.value = '';
+  connection('Connecting');
+  refresh();
+});
+for (const id of ['kind-filter', 'outcome-filter']) $(id).addEventListener('change', render);
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(timer);
+  if (latest && performance.now() - lastRead > 5000) { connection('Last snapshot stale · refreshing'); render(); }
+  if (!document.hidden) refresh();
+});
+</script>
+</body>
+</html>

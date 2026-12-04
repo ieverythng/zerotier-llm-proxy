@@ -28,7 +28,8 @@ def port_open(port):
 
 
 class StackLifecycle:
-    def __init__(self, client=None, registry_path=None, base_url="http://127.0.0.1:4141", state_dir=None, direct=False, *, identify=process_identity, port_probe=port_open, spawn=subprocess.Popen, clock=time.monotonic, sleep=time.sleep, start_timeout=390, stop_timeout=30):
+    def __init__(self, client=None, registry_path=None, base_url="http://127.0.0.1:4141", state_dir=None, direct=False, *, identify=process_identity, port_probe=port_open, spawn=subprocess.Popen, clock=time.monotonic, sleep=time.sleep, start_timeout=390, stop_timeout=30, runtime_root=None):
+        self.runtime_root = Path(runtime_root or ROOT).resolve()
         self.registry_path = Path(registry_path or ROOT / "config" / "models.json").resolve()
         self.state_dir = Path(state_dir or ROOT / ".runtime" / "local-stack").resolve()
         self.client = client or StackClient(base_url, state_dir=self.state_dir)
@@ -123,8 +124,8 @@ class StackLifecycle:
                 raise StackError(observed.get("message", "Stack ownership could not be verified."), 409)
             child = None
             if observed["state"] == "stopped":
-                python = ROOT / ".runtime" / "local-model-deps" / "tui-rich15.0.0" / "Scripts" / "python.exe"
-                script = ROOT / "scripts" / "windows" / "local_model_supervisor.py"
+                python = self.runtime_root / ".runtime" / "local-model-deps" / "tui-rich15.0.0" / "Scripts" / "python.exe"
+                script = self.runtime_root / "scripts" / "windows" / "local_model_supervisor.py"
                 if not python.is_file() or not script.is_file() or not self.registry_path.is_file():
                     raise StackError("Staged launcher runtime or registry is missing. Run Install-LocalModelRuntime.ps1 first.", 503)
                 self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -133,7 +134,7 @@ class StackLifecycle:
                     command.append("--direct")
                 flags = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
                 with (self.state_dir / "supervisor.stdout.log").open("ab") as stdout, (self.state_dir / "supervisor.stderr.log").open("ab") as stderr:
-                    child = self.spawn(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=flags, start_new_session=os.name != "nt")
+                    child = self.spawn(command, cwd=self.runtime_root, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=flags, start_new_session=os.name != "nt")
             if not attached:
                 deadline = self.clock() + self.start_timeout
                 while self.clock() < deadline:

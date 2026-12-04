@@ -208,6 +208,26 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(history.series("cpu", 6, BASE + timedelta(seconds=4)), (None, None, None, None, None, 50))
         self.assertEqual(history.series("gpu", 6, BASE + timedelta(seconds=4)), (None, None, 0, None, None, 50))
 
+    def test_chart_holds_confirmed_intervals_without_filling_stale_or_missing_spans(self):
+        history = ResourceHistory(window_seconds=12, fresh_seconds=3)
+        for seconds, gpu in ((0, 0), (2, 60), (4, None), (6, 70), (11, 80)):
+            history.observe(observation(seconds, gpu_utilization_percent=gpu), connected=True)
+        end = BASE + timedelta(seconds=12)
+        self.assertEqual(history.series('gpu', 12, end, hold=True),
+                         (0, 0, 60, None, None, None, 70, None, None, None, None, 80))
+        self.assertEqual(history.series('gpu', 12, end),
+                         (0, None, 60, None, None, None, 70, None, None, None, None, 80))
+
+    def test_chart_does_not_hold_across_a_reconnect(self):
+        history = ResourceHistory(window_seconds=8)
+        history.observe(observation(0), connected=True)
+        history.observe({}, connected=False)
+        history.observe(observation(3), connected=True)
+        history.observe(observation(5), connected=True)
+        end = BASE + timedelta(seconds=8)
+        self.assertEqual(history.series('cpu', 8, end, hold=True),
+                         (25, None, None, 25, 25, 25, None, None))
+
     def test_missing_cpu_does_not_erase_other_observed_metrics(self):
         history = ResourceHistory()
         history.observe(observation(cpu_utilization_percent=None, cpu_interval_seconds=None), connected=True)
@@ -265,7 +285,16 @@ class HistoryTests(unittest.TestCase):
                 if width >= 110:
                     self.assertIn("██", text)
                     self.assertNotIn("⠁", text)
+                    lanes = [line for line in text.splitlines() if 'GW at poll ┤' in line]
+                    self.assertEqual(len(lanes), 1)
+                    self.assertIn('−120s', lanes[0])
+                    self.assertTrue(lanes[0].rstrip().endswith('now'))
                 self.assertLessEqual(len(text.splitlines()), 16 if width >= 110 else 12)
+        short = io.StringIO()
+        Console(file=short, width=80, color_system=None).print(
+            render_resource_history(history, 80, 19, now=BASE + timedelta(seconds=120)))
+        self.assertIn('holds/gaps', short.getvalue())
+        self.assertNotIn('GW', short.getvalue())
 
 
 if __name__ == "__main__":

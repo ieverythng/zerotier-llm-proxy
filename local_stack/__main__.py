@@ -22,6 +22,8 @@ def main(argv=None):
     ui = commands.add_parser("ui", help="Open the interactive terminal selector")
     ui.add_argument("--base-url", default="http://127.0.0.1:4141")
     ui.add_argument("--registry", default=str(root / "config" / "models.json"))
+    ui.add_argument("--state-dir", help="Use an existing canonical supervisor state directory")
+    ui.add_argument("--runtime-root", type=Path, help="Use the staged supervisor and Python from this canonical checkout")
     ui.add_argument("--snapshot", action="store_true", help="Render one status frame without interactive input")
     ui.add_argument("--direct", action="store_true", help="Explicitly start/attach the direct diagnostic route")
     status = commands.add_parser("status", help="Show sanitized gateway status")
@@ -49,7 +51,19 @@ def main(argv=None):
             print(json.dumps(StackClient(args.base_url, state_dir=args.state_dir).status(), indent=2))
             return 0
         from .tui import run
-        return run(base_url=getattr(args, "base_url", "http://127.0.0.1:4141"), registry_path=getattr(args, "registry", str(root / "config" / "models.json")), snapshot=getattr(args, "snapshot", False), direct=getattr(args, "direct", False)) or 0
+        base_url = getattr(args, "base_url", "http://127.0.0.1:4141")
+        registry = getattr(args, "registry", str(root / "config" / "models.json"))
+        state_dir = getattr(args, "state_dir", None)
+        client = lifecycle = None
+        runtime_root = getattr(args, "runtime_root", None)
+        if runtime_root and not state_dir:
+            parser.error('--runtime-root requires --state-dir')
+        if state_dir is not None:
+            from .lifecycle import StackLifecycle
+            lifecycle = StackLifecycle(base_url=base_url, state_dir=state_dir, registry_path=registry, runtime_root=runtime_root)
+            client = lifecycle.client
+        return run(base_url=base_url, registry_path=registry, client=client, lifecycle=lifecycle,
+                   snapshot=getattr(args, "snapshot", False), direct=getattr(args, "direct", False)) or 0
     except StackError as exc:
         print(f"Local stack: {exc}", file=sys.stderr)
         return 1

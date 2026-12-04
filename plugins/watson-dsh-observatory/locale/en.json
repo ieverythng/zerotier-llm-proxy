@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Watson Observatory offline preview",
+    "description": "Expand Watson Observatory · Offline preview below the composer to see a synthetic request trajectory. It reads no session data, makes no model or Watson requests, and adds no controls. Turning the bundle off removes the preview."
+  }
+}

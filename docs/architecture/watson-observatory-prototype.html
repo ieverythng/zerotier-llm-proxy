@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- Throwaway prototype: which layout makes observed vs inferred stages and busy rejections clearest? Open this file; no server or network. -->
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watson Observatory · interaction prototype</title>
+<style>
+:root { color-scheme:dark; font:16px/1.5 system-ui,sans-serif; --bg:#101820; --panel:#192630; --edge:#344753; --txt:#edf5f5; --muted:#aec1cb; --accent:#70e1d5; --warn:#ffd192; }
+* { box-sizing:border-box } body { background:var(--bg); color:var(--txt); margin:0 auto; max-width:76rem; padding:2rem clamp(1rem,4vw,4rem) 8rem }
+header { border-bottom:1px solid var(--edge); padding-bottom:1rem } h1 { margin:.2rem 0; font-size:clamp(2rem,4vw,3rem) } h2 { margin-top:0; font-size:1.15rem } p { margin:.4rem 0 1rem } .muted, small { color:var(--muted) }
+.panel,.node { border:1px solid var(--edge); border-radius:1rem; padding:1.1rem; background:var(--panel) }
+.node { min-width:0; overflow-wrap:anywhere; transition:background .28s,border-color .28s } .node strong { display:block } .node[data-source=inferred] { border-style:dashed } .node[data-active=true] { border-color:var(--accent); background:#18333a }
+.nodes { display:grid; grid-template-columns:repeat(auto-fit,minmax(9.5rem,1fr)); gap:.65rem; margin-top:1rem }
+main { margin-top:1.25rem } .summary { display:grid; gap:.9rem; grid-template-columns:repeat(auto-fit,minmax(12rem,1fr)); margin-bottom:1.25rem }
+.metric b { display:block; font-size:1.4rem } .rows { display:grid; gap:.5rem } .row { padding:.65rem; border-bottom:1px solid var(--edge); display:grid; grid-template-columns:.6fr 1fr 1.15fr 1fr; gap:.6rem; font-variant-numeric:tabular-nums }
+.row[data-outcome=rejected],.row[data-outcome=failed] { color:var(--warn) } .split { display:grid; grid-template-columns:minmax(11rem,1fr) 2fr; gap:1rem } .rail .nodes { grid-template-columns:1fr } .quick .nodes { grid-template-columns:1fr 1fr }
+.controls { display:flex; flex-wrap:wrap; gap:.5rem; position:fixed; bottom:0; left:0; right:0; margin:0; padding:.75rem max(1rem,calc((100vw - 69rem) / 2)); background:#0d141bf5; border-top:1px solid var(--edge); align-items:center }
+button { color:var(--txt); background:var(--panel); border:1px solid var(--edge); border-radius:.6rem; padding:.4rem .65rem; font:inherit; cursor:pointer } button[aria-pressed=true] { border-color:var(--accent); color:var(--accent) } button:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+@media (max-width:42rem) { .split { grid-template-columns:1fr } .row { grid-template-columns:1fr 1fr } }
+@media(prefers-reduced-motion:reduce) { * { transition:none!important } } body[data-motion=off] * { transition:none!important }
+</style>
+<header><small>WATSON LOCAL / SYNTHETIC FIXTURE / NOT CONNECTED</small><h1>Observatory</h1><p class="muted">A read-only study of one inference slot. No request bodies, credentials, or live controls.</p></header>
+<main id="view"></main>
+<nav class="controls" aria-label="Prototype controls" id="controls"></nav>
+<script>
+'use strict';
+const completed={id:'req-14',outcome:'completed',last_stage:'first_content',error_kind:null,admitted:true,duration_ms:1220};
+const rejected={id:'req-16',outcome:'rejected',last_stage:'validated',error_kind:'busy',admitted:false,duration_ms:2};
+const failed={id:'req-15',outcome:'failed',last_stage:'response_headers',error_kind:'upstream_io',admitted:true,duration_ms:27000};
+const unknown={state:'unknown',source:'unknown'};
+const inFlight={state:'in_flight',source:'inferred'};
+function fixture(state,active,recent,backend){return {version:1, generation:'fixture-generation',stage:state, active,
+  nodes:{gateway:{state:active.length?'active':'idle',source:'observed'},headroom:active.length?inFlight:unknown,litellm:active.length?inFlight:unknown},
+  backend:{state:backend,source:'authenticated_metrics',correlation:'process_not_request',stale:backend==='unknown'}, recent}}
+const fixtures={idle:fixture('Idle',[],[completed],'idle'),
+  contention:fixture('Transport active',[{id:'req-15',stage:'forward_wait'}],[completed,rejected],'processing'),
+  failed:fixture('Idle after failure',[],[completed,rejected,failed],'unknown')};
+const hops=['DSH','Watson gate','Headroom','LiteLLM','llama.cpp'];
+const human=value=>String(value).replaceAll('_',' ');
+const layoutNames={flow:'Flow', incidents:'Incidents', inventory:'Inventory'};
+const fromUrl = new URLSearchParams(location.search).get('variant');
+let variant=Object.hasOwn(layoutNames,fromUrl)?fromUrl:'flow'; let scene='contention'; let motion=true;
+const view=document.querySelector('#view'); const controls=document.querySelector('#controls');
+const el=(tag,text='',cls='')=>{const x=document.createElement(tag); x.textContent=text; x.className=cls; return x};
+function panel(title, children){const box=el('section','','panel');box.append(el('h2',title),...children);return box}
+function nodes(f){const box=el('div','','nodes');const values=[unknown,{...f.nodes.gateway,state:f.active[0]?.stage??f.nodes.gateway.state},f.nodes.headroom,f.nodes.litellm,f.backend];values.forEach(({state,source},i)=>{const a=el('article','','node');a.dataset.source=state==='unknown'?'unknown':i===4?'process sample':source;a.dataset.active=String(['in_flight','forward_wait','processing'].includes(state));a.append(el('strong',hops[i]),el('span',human(state)),el('small',` · ${a.dataset.source}`));box.append(a)});return box}
+function history(f){const box=el('div','','rows');for(const r of [...f.recent].reverse()){const row=el('div','','row');row.dataset.outcome=r.outcome;const detail=r.error_kind?`${human(r.error_kind)} · ${r.admitted?'admitted':'not admitted'}`:`${(r.duration_ms/1000).toFixed(2)} s`;[r.id,r.outcome,human(r.last_stage),detail].forEach(v=>row.append(el('span',v)));box.append(row)}return box}
+function inventory(f){const box=el('div','','summary');for(const [k,v] of [['Resident (fixture)','Inkling Mini Long'],['Context / output','150,016 / 10,000'],['Free VRAM (fixture)','912 MiB'],['Available RAM (fixture)','2.37 GiB'],['Admission','One slot'],['Current state',f.stage]]){const m=el('section','','panel metric');m.append(el('small',k),el('b',v));box.append(m)}return box}
+function render(){const f=fixtures[scene];const flow=()=>panel('Route evidence',[el('small','Dashed nodes are inferred. Backend activity is process-wide. No DSH attempt is linked in this fixture.'),nodes(f)]);const log=()=>panel('Recent transport outcomes',[el('small','Completion means gateway transport, not task success.'),history(f)]);
+ view.replaceChildren();if(variant==='flow'){view.append(inventory(f),flow(),log())}else if(variant==='incidents'){const layout=el('div','','split');const rail=el('aside','','rail');rail.append(flow());const detail=el('div');detail.append(log(),inventory(f));layout.append(rail,detail);view.append(layout)}else{view.append(panel('Model selection (preview)',[el('p','Current resident only. Register, load, benchmark and stop remain in the canonical launcher.'),inventory(f)]));const columns=el('div','','split quick');columns.append(flow(),log());view.append(columns)}
+ for (const b of controls.querySelectorAll('button[data-group]')) b.setAttribute('aria-pressed',String((b.dataset.group==='layout'?variant:scene)===b.dataset.value));}
+function toggle(label,group,value,action){const b=el('button',label);b.type='button';b.dataset.group=group;b.dataset.value=value;b.addEventListener('click',action);controls.append(b);return b}
+for(const [k,label] of Object.entries(layoutNames))toggle(label,'layout',k,()=>{variant=k;render()});
+for(const [k,label] of [['idle','Idle'],['contention','Busy'],['failed','Failure']])toggle(label,'scene',k,()=>{scene=k;render()});
+const animation=el('button','Motion');animation.type='button';animation.setAttribute('aria-pressed','true');animation.addEventListener('click',()=>{motion=!motion;document.body.dataset.motion=motion?'on':'off';animation.setAttribute('aria-pressed',String(motion))});controls.append(animation);
+render();
+</script></html>

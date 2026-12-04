@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Watson Observatory 离线预览",
+    "description": "展开输入框下方的“Watson Observatory · 离线预览”即可查看合成请求轨迹。不读取会话数据、不向模型或 Watson 发出请求，也不添加运行控制。关闭此插件包即可移除预览。"
+  }
+}

@@ -280,6 +280,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         headers_sent = False
         admission = False
+        accepted = False  # Historical admission; the lease may be released before writing the terminal result.
         flow = self.server.request_flow
         tracked = flow.begin('inference' if self.path == '/v1/chat/completions' else 'benchmark') if self.path in {'/v1/chat/completions', '/control/benchmark'} else None
         outcome, error_kind = 'completed', None
@@ -312,18 +313,25 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     context = runtime._context(model, context)
                 flow.describe(tracked, model['id'])
                 runtime.acquire("benchmark")
-                admission = True
+                admission = accepted = True
                 flow.accept(tracked)
                 flow.stage(tracked, 'benchmark')
                 result = run_benchmark(runtime, model["id"], context=context, profile=body.get("profile", "quick"))
+                # The completed benchmark has no more worker operations. A
+                # length-framed result can complete before this handler returns.
+                runtime.release()
+                admission = False
                 io_phase = 'client_write'
+                # Once the response writer starts it may have committed some
+                # headers or body bytes. Never append a second HTTP response.
+                headers_sent = True
                 self._json(200, result)
             elif self.path == "/v1/chat/completions":
                 model = runtime.find_model(body.get("model"))
                 prepared = prepare_chat(body, model)
                 flow.describe(tracked, model['id'], prepared.get('stream', False))
                 runtime.acquire("inference")
-                admission = True
+                admission = accepted = True
                 flow.accept(tracked)
                 flow.stage(tracked, 'load_or_validate')
                 runtime.ensure_loaded(model["id"])
@@ -391,14 +399,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if io_phase in {'client_body', 'client_write'}:
                 outcome, error_kind = 'cancelled', 'local_disconnect'
             else:
-                outcome, error_kind = ('failed' if admission else 'rejected'), 'upstream_io'
+                outcome, error_kind = ('failed' if accepted else 'rejected'), 'upstream_io'
             self.close_connection = True
         except Exception as exc:
-            outcome = 'failed' if admission else 'rejected'
+            if isinstance(exc, ConnectionAbortedError) and io_phase in {'client_body', 'client_write'}:
+                outcome, error_kind = 'cancelled', 'local_disconnect'
+                self.close_connection = True
+                return  # finally still releases admission and settles the request
+            outcome = 'failed' if accepted else 'rejected'
             if isinstance(exc, StackError):
-                error_kind = 'upstream_http' if exc.status == 502 else 'busy' if exc.status == 409 else 'authorization' if exc.status in {401, 403} else 'stopping_or_unavailable' if exc.status == 503 and not admission else 'validation' if not admission else 'operation_error'
+                error_kind = 'upstream_http' if exc.status == 502 else 'busy' if exc.status == 409 else 'authorization' if exc.status in {401, 403} else 'stopping_or_unavailable' if exc.status == 503 and not accepted else 'validation' if not accepted else 'operation_error'
+            elif accepted and isinstance(exc, OSError):
+                error_kind = 'client_write_io' if io_phase == 'client_write' else 'upstream_io'
             else:
-                error_kind = 'upstream_io' if admission and isinstance(exc, OSError) else 'internal'
+                error_kind = 'internal'
             if headers_sent:
                 self.close_connection = True
             else:

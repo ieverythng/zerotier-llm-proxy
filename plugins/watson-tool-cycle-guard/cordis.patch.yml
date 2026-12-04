@@ -1,0 +1,4 @@
+- insert:
+    - id: watson-tool-cycle-guard
+      name: '@local/watson-tool-cycle-guard'
+      config: {}

@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 from urllib.error import HTTPError
 
 from local_stack.client import StackClient
@@ -35,12 +35,9 @@ class LifecycleTests(unittest.TestCase):
         self.time = 0
         def sleep(seconds):
             self.time += seconds
-        self.lifecycle = StackLifecycle(self.client, self.registry, state_dir=self.state, identify=lambda pid: self.identities.get(pid), port_probe=lambda port: port in self.ports, spawn=self.spawn, clock=lambda: self.time, sleep=sleep, start_timeout=1, stop_timeout=1)
-        self.root_patch = patch('local_stack.lifecycle.ROOT', self.root)
-        self.root_patch.start()
+        self.lifecycle = StackLifecycle(self.client, self.registry, state_dir=self.state, identify=lambda pid: self.identities.get(pid), port_probe=lambda port: port in self.ports, spawn=self.spawn, clock=lambda: self.time, sleep=sleep, start_timeout=1, stop_timeout=1, runtime_root=self.root)
 
     def tearDown(self):
-        self.root_patch.stop()
         self.temp.cleanup()
 
     def seed_ready(self):
@@ -62,6 +59,8 @@ class LifecycleTests(unittest.TestCase):
         result = self.lifecycle.start('inkling2-mini', 8192)
         self.assertEqual(result['status'], 'started')
         self.client.load.assert_called_once_with('inkling2-mini', 8192)
+        self.assertEqual(self.spawn.call_args.kwargs['cwd'], self.root)
+        self.assertEqual(Path(self.spawn.call_args.args[0][0]), self.root / '.runtime/local-model-deps/tui-rich15.0.0/Scripts/python.exe')
         self.assertIn('--serve', self.spawn.call_args.args[0])
         self.assertIn('--registry', self.spawn.call_args.args[0])
 

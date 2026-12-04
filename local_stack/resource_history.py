@@ -235,7 +235,8 @@ class ResourceHistory:
         age = (now - self.samples[-1].timestamp).total_seconds()
         return self.samples[-1] if 0 <= age <= self.fresh_seconds else None
 
-    def series(self, metric: str, columns: int, now: datetime | None = None) -> tuple[float | None, ...]:
+    def series(self, metric: str, columns: int, now: datetime | None = None, *, hold=False) -> tuple[float | None, ...]:
+        """Bucket measurements; optionally hold between adjacent fresh observations only."""
         if metric not in METRICS or type(columns) is not int or columns < 1:
             raise ValueError("Choose a known metric and positive chart width.")
         now = now or datetime.now(timezone.utc)
@@ -247,15 +248,17 @@ class ResourceHistory:
         for sample in self.samples:
             index = _bucket(sample.timestamp.timestamp(), end, self.window_seconds, columns)
             if index is not None:
-                if previous is not None and index <= previous_index + 1 and (
-                    previous.segment != sample.segment
-                    or (sample.timestamp - previous.timestamp).total_seconds() > self.fresh_seconds
-                ):
-                    gap_columns.add(previous_index)
-                    buckets[previous_index] = None
+                value = sample.percentages[metric]
+                if previous is not None:
+                    contiguous = (previous.segment == sample.segment
+                                  and (sample.timestamp - previous.timestamp).total_seconds() <= self.fresh_seconds)
+                    if not contiguous and index <= previous_index + 1:
+                        gap_columns.add(previous_index)
+                        buckets[previous_index] = None
+                    elif hold and contiguous and value is not None and buckets[previous_index] is not None:
+                        buckets[previous_index + 1:index] = [buckets[previous_index]] * max(0, index - previous_index - 1)
                 previous, previous_index = sample, index
                 # Downsampling never hides a known missing value within a bucket.
-                value = sample.percentages[metric]
                 if value is None:
                     gap_columns.add(index)
                 buckets[index] = None if index in gap_columns else value
@@ -355,33 +358,34 @@ def render_resource_history(history: ResourceHistory, width=110, height=None, *,
         table.add_column(ratio=1)
         chart_width = max(6, width - 5 - min(29, max(12, width // 3)) - 9)
         for metric in METRICS:
-            table.add_row(Text(NAMES[metric], style=COLORS[metric]), Text(history.label(metric, now), no_wrap=True, overflow="ellipsis"), Text(sparkline(history.series(metric, chart_width, now)), style=COLORS[metric], no_wrap=True))
-        axis = Text(f"0–100% scale · {span} → now ({now:%H:%M:%S} UTC) · blanks = gaps", style="dim", no_wrap=True, overflow="ellipsis")
-        table.add_row(Text("GW", style="bold cyan"), Text(gw_status + " at poll", style="dim", no_wrap=True), Text(history.gateway_lane(chart_width, now), style="cyan", no_wrap=True))
+            table.add_row(Text(NAMES[metric], style=COLORS[metric]), Text(history.label(metric, now), no_wrap=True, overflow="ellipsis"), Text(sparkline(history.series(metric, chart_width, now, hold=True)), style=COLORS[metric], no_wrap=True))
+        axis = Text(f"0–100% · {span} → now ({now:%H:%M:%S} UTC) · holds/gaps", style="dim", no_wrap=True, overflow="ellipsis")
         if height is not None and height < 24:
             scope = "SYSTEM ONLY" if "system-only" in status else "SYSTEM-WIDE"
-            short_axis = Text(f"{scope}{age} · 0–100% · {span} → now · gaps=unknown", style="dim", no_wrap=True, overflow="ellipsis")
+            short_axis = Text(f"{scope}{age} · {span} → now · holds/gaps", style="dim", no_wrap=True, overflow="ellipsis")
             return Panel(Group(table, short_axis), title="SYSTEM HISTORY · H returns", border_style="cyan")
+        table.add_row(Text("GW", style="bold cyan"), Text(gw_status + " at poll", style="dim", no_wrap=True), Text(history.gateway_lane(chart_width, now), style="cyan", no_wrap=True))
         compact_key = Text("GW: v load · w wait · h hdr · s stream · a text · b bench · + × end · * multi", style="dim", no_wrap=True, overflow="ellipsis")
         return Panel(Group(table, axis, compact_key, legend), title="SYSTEM HISTORY · H returns", border_style="cyan")
     chart_width = max(8, (width - 2) // 2 - 11)
     panels = []
     for metric in METRICS:
-        values = history.series(metric, chart_width, now)
+        values = history.series(metric, chart_width, now, hold=True)
         graph = bar_rows(values, 3)
         body = Text(no_wrap=True)
         for label, row in zip(("100 ┤", " 50 ┤", "  0 ┤"), graph):
             body.append(label, style="dim")
             body.append(row, style=COLORS[metric])
             body.append("\n")
-        body.append(" GW ┤", style="dim")
-        body.append(history.gateway_lane(chart_width, now), style="bright_cyan")
-        body.append(f"\n     {span}" + " " * max(1, chart_width - len(span) - 3) + "now", style="dim")
+        body.append(f"     {span}" + " " * max(1, chart_width - len(span) - 3) + "now", style="dim")
         panels.append(Panel(body, title=Text(NAMES[metric] + " · " + history.label(metric, now)), border_style=COLORS[metric], padding=(0, 1)))
     grid = Table.grid(expand=True, padding=(0, 1))
     grid.add_column(ratio=1, width=(width - 2) // 2)
     grid.add_column(ratio=1, width=(width - 2) // 2)
     grid.add_row(panels[0], panels[1])
     grid.add_row(panels[2], panels[3])
-    legend.append(f" · blanks = gaps · GW {gw_status}")
-    return Group(grid, key, legend)
+    lane = Text(f"GW at poll ┤ {span} ", style="dim", no_wrap=True, overflow="ellipsis")
+    lane.append(history.gateway_lane(max(1, width - lane.cell_len - 4), now), style="bright_cyan")
+    lane.append(" now", style="dim")
+    legend.append(f" · held between fresh samples · blanks = gaps · GW {gw_status}")
+    return Group(grid, lane, key, legend)

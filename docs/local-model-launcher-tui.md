@@ -94,8 +94,12 @@ zoom level, not a lease or a sampling timeout. Both views share the same
 bounded in-memory history; nothing is written to disk. RAM and VRAM percentages
 use measured totals, not model footprint estimates. CPU activity is averaged
 over the recorded interval. Missing, stale, and disconnected samples remain
-gaps, not zeros. Wide terminals show filled history charts with sample age;
-narrow ones show compact sparklines. Flow animation only runs for fresh active
+gaps, not zeros. Wide terminals show filled history charts with sample age and
+one shared gateway marker lane; narrow ones show compact sparklines. For a
+continuous bar, the display holds the earlier measurement between adjacent fresh
+samples from the same observation segment. It does not smooth the numbers or
+carry them over a known gap, reconnect, or the end of the last measured sample.
+Flow animation only runs for fresh active
 observations, not for idle or stale data. Keys are handled before repaint, with
 a 20 ms input-check interval; status remains on a separate two-second cadence.
 A faster paint is not an invented telemetry sample.
@@ -118,6 +122,39 @@ module directly reports it.
 The [trace synchronization design](<architecture/watson-trace-synchronization.md>)
 explains how to prove request-level handoffs before displaying them as observed.
 Neither feature changes DSH context or reports an unobserved token position.
+
+## Opening a development checkout against the existing stack
+
+At the worktree root, run **`.\Watson.ps1`** (no arguments) for the terminal with
+model controls. Use `.\Watson.ps1 -Snapshot` for one read-only terminal frame.
+The [root launcher](<../Watson.ps1>) locates the main checkout through Git, uses
+its staged interpreter, state and supervisor, and displays the *current worktree's*
+UI. It works even when invoked by absolute path from another directory. Opening
+the terminal does not load a model or start a second stack.
+
+## Optional browser viewer
+
+From the worktree root, run **`.\Watson.ps1 -Browser`** in a private interactive
+PowerShell terminal. Open `http://127.0.0.1:4142/` and paste the **view key printed
+by that terminal**. You do not need to create a key, find a token file, or start
+Node.js. The key unlocks read-only status for this run only; it is not a DSH,
+Watson control, or inference credential. Do not put it in a URL or share it.
+The viewer refuses redirected terminals rather than leaking the key to a log.
+Ctrl+C closes just the viewer. It neither starts nor stops Watson.
+
+The viewer reads authenticated status from the verified supervisor, exposes an
+allowlisted snapshot with no request bodies or session data, and keeps stack
+controls in the canonical terminal. Gateway outcomes are transport outcomes;
+proxy states are inferred; backend samples are process-wide. For DSH's native
+**right sidebar**, open Start (or **+**) → **More tools → Open Watson Observatory**.
+Use **Show Observatory on Start** for the guide-card shortcut. No standalone
+browser or view key is needed. From the worktree root, `.\Watson.ps1 -Export`
+writes one sanitized `watson-observatory.json` under `.runtime\observatory`.
+Import that exact file in the tab. Alternatively `.\Watson.ps1 -Watch` refreshes
+the file every three seconds; use the tab's Watch option where the browser
+supports file handles. Ctrl+C ends the exporter only. The file is local,
+stack-wide evidence, not the current chat's trajectory. Old captures may be
+stale. The offline admission queue is not wired into any live listener.
 
 ## One Inkling row, explicit context profiles
 
