@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-bendek-workspace-bridge",
+  "version": "0.3.1",
+  "private": true,
+  "description": "Direct thread discovery and attributed messaging across DSH projects.",
+  "author": "tonyzdev (transport upstream); UAH coordination authors; local Desktop port",
+  "license": "(MIT AND BSD-3-Clause)",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "locale",
+    "icon.svg",
+    "skills",
+    "LICENSE",
+    "UAH-LICENSE",
+    "README.md",
+    "UPSTREAM.json",
+    "test",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=24.22.3",
+    "dsh": "0.3.0-rc.2 || 0.3.0-rc.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

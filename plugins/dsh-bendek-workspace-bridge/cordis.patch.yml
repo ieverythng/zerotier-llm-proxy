@@ -1,0 +1,5 @@
+- insert:
+    - id: local-bendek-workspace-bridge
+      name: '@local/dsh-bendek-workspace-bridge'
+      config:
+        scope: profile
