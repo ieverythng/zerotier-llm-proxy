@@ -9,7 +9,6 @@ import os
 import re
 import secrets
 import subprocess
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -380,7 +379,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             if self.path == "/health":
                 self._validate_request(public=True)
-                self._json(200, {"status": "ok", "gateway": "watson-local", "model_ready": bool(self.server.runtime.record)})
+                ready = self.server.runtime.status(sample_resources=False).get('model_ready') is True
+                self._json(200, {"status": "ok", "gateway": "watson-local", "model_ready": ready})
             elif self.path == "/v1/models":
                 self._validate_request()
                 self._json(200, model_catalog(self.server.runtime))
@@ -393,7 +393,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._json(200,self.server.handoff_source())
             elif self.path == "/control/status":
                 self._validate_request(control=True)
-                self._json(200, {**self.server.runtime.status(), 'gateway_process': {'pid': os.getpid(), 'identity': process_identity(os.getpid())}, 'request_flow': self.server.flow_status(), 'override': self.server.runtime.override_status()})
+                self._json(200, {**self.server.runtime.status(), 'inkling_transition': 1, 'gateway_process': {'pid': os.getpid(), 'identity': process_identity(os.getpid())}, 'request_flow': self.server.flow_status(), 'override': self.server.runtime.override_status()})
             else:
                 raise StackError("Unknown route.", 404)
         except Exception as exc:
@@ -451,6 +451,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             elif self.path == '/control/managed-swap-load':
                 from .managed_swap_control import load_fresh
                 self._json(200,load_fresh(self.server,body))
+            elif self.path == '/control/inkling-transition':
+                from .managed_swap_control import inkling_transition
+                self._json(200,inkling_transition(self.server,body))
             elif self.path == '/control/abort-inference':
                 if set(body)!={'expected_generation','expected_request_id'}:
                     raise StackError('Exact generation and request ID required.',400)
@@ -515,6 +518,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if guard is not None: guard.check()
                     lease.verify()
                 runtime.bind_override_request(tracked['id'])
+                flow.bind_worker(tracked, OwnedBackendMetrics.resident_epoch(runtime.record))
                 request = urllib.request.Request(self.server.upstream + "/chat/completions", data=json.dumps(prepared).encode("utf-8"), headers=self.server.upstream_headers(), method="POST")
                 flow.stage(tracked, 'forward_wait')
                 if classic:

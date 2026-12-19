@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL = "inkling2-unbound-fast"
 KIND = "polystrata-loopback"
 CTX = 150016
+COLD_RAM_MIB, COLD_VRAM_MIB = 3709, 14823
 ENGINE = ROOT / ".runtime/hill-r43/engines/PolyStrata-v0.2.20-poly.16-cuda"
 CUDA = ROOT / ".runtime/local-model-deps/llama-b13494-win-cuda135"
 STORE = Path("D:/MODELS/watson-r43")

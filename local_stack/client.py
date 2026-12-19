@@ -77,6 +77,10 @@ class StackClient:
     def load_fresh(self, model, context, expected_generation):
         return self._request('/control/managed-swap-load', {'model':model,'context':context,'expected_generation':expected_generation})
 
+    def inkling_transition(self, source, model):
+        # A legacy gateway cannot interpret a reviewed switch as a generic Load.
+        return self._request('/control/inkling-transition', {'source':source, 'model':model})
+
     def abort_inference(self, expected_generation, expected_request_id):
         return self._request('/control/abort-inference', {'expected_generation':expected_generation,
                              'expected_request_id':expected_request_id}, timeout=20)

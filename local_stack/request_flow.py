@@ -79,6 +79,11 @@ class RequestFlow:
                 self.counters["accepted"] += 1
                 self.counters["active"] += 1
 
+    def bind_worker(self, record, epoch):
+        with self.lock:
+            if epoch and record['_accepted'] and not record['_finished']:
+                record['worker_epoch'] = epoch
+
     def stage(self, record, stage):
         if stage not in STAGES:
             raise ValueError("Unknown metadata stage")
@@ -106,6 +111,8 @@ class RequestFlow:
         now = self.clock() if now is None else now
         fields = {"id", "model", "kind", "stage", "source", "streaming", "first_content_ms", "bytes_forwarded", "event_seq"}
         result = {key: record[key] for key in fields}
+        if 'worker_epoch' in record:
+            result['worker_epoch'] = record['worker_epoch']
         result["elapsed_ms"] = round(max(0, now - record["_started"]) * 1000, 3)
         result["stage_elapsed_ms"] = round(max(0, now - record["_stage_started"]) * 1000, 3)
         return result
@@ -186,6 +193,12 @@ class OwnedBackendMetrics:
     def _epoch(record):
         encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:16]
+
+    @classmethod
+    def resident_epoch(cls, row):
+        if not isinstance(row, dict) or row.get('ready') is not True:
+            return None
+        return cls._epoch({k:row[k] for k in ('pid','identity','model','context')})
 
     def maybe_refresh(self):
         owned = self._owned()

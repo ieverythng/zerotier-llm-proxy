@@ -389,7 +389,7 @@ def main():
     try:
         mem = sampler.sample()
         need(
-            mem["ram_gib"] * 1024 >= 3709 and mem["gpu_free_mib"] >= 14823,
+            mem["ram_gib"] * 1024 >= p.COLD_RAM_MIB and mem["gpu_free_mib"] >= p.COLD_VRAM_MIB,
             "physical startup reserve",
         )
     finally:

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from local_stack.registry import StackError, load_registry, resource_limits
+from local_stack import poly_profile as poly
 from local_stack.runtime import ModelRuntime
 
 
@@ -54,6 +55,32 @@ class ProfileResourceTests(unittest.TestCase):
         runtime._backend_idle = Mock()
         runtime.sleep = Mock()
         return runtime, identity
+
+    def test_poly_cold_reserve_matches_bridge_and_rejects_unknown_samples(self):
+        model = poly.profile()
+        runtime, _ = self.make_runtime()
+        runtime.base_registry['models'].append(model)
+        good = resources(14823, 3709/1024)
+        runtime.resources.return_value = good
+        self.assertEqual(runtime._telemetry_gate(model, startup=True), good)
+        for field in good:
+            for bad in (None, True, float('nan'), float('inf'), -1):
+                with self.subTest(field=field,bad=bad), self.assertRaises(StackError):
+                    runtime.resources.return_value = {**good,field:bad}
+                    runtime._telemetry_gate(model,startup=True)
+        for sample in (resources(14822, 4),resources(14823, 3708/1024)):
+            runtime.resources.return_value = sample
+            with self.assertRaisesRegex(StackError, 'Unbound startup: RAM .*3,709 MiB, VRAM .*14,823 MiB'):
+                runtime._telemetry_gate(model,startup=True)
+        runtime.spawn.assert_not_called();runtime.terminate.assert_not_called()
+
+    def test_fixed_poly_load_does_not_save_a_context_override(self):
+        runtime,_ = self.make_runtime()
+        runtime.base_registry['models'].append(poly.profile())
+        runtime.ensure_loaded=Mock(side_effect=lambda *args:setattr(runtime,'record',dict(context=poly.CTX)))
+        runtime.load(poly.MODEL,poly.CTX)
+        self.assertNotIn(poly.MODEL,runtime.overrides['models'])
+        self.assertFalse((runtime.state_dir/'overrides.json').exists())
 
     def test_registry_only_exact_keys_and_typed_bounded_values(self):
         self.assertEqual(load_registry(self.config)["models"][1]["experimental_resources"], EXPERIMENTAL)

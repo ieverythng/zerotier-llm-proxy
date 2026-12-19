@@ -183,7 +183,7 @@ def process_identity(pid: int) -> dict | None:
         return None
 
 
-def process_exit_verified(entry: dict) -> bool:
+def process_exit_verified(entry: dict, *, allow_reuse=True) -> bool:
     """On Windows, distinguish gone/replaced from access denied or unknown."""
     pid = entry.get('pid')
     if os.name != 'nt' or type(pid) is not int or pid <= 0 or not entry.get('identity'):
@@ -199,8 +199,35 @@ def process_exit_verified(entry: dict) -> bool:
         # stops reporting its executable. Check exit before querying identity.
         if kernel.WaitForSingleObject(handle,0) == 0:
             return True
+        if not allow_reuse:
+            return False
         identity = _windows_identity(handle)
         return bool(identity and identity != entry['identity'])
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def private_resident_mib(entry: dict) -> int:
+    """Reclaim estimate for one owned worker, never committed or shared pages."""
+    if os.name != 'nt' or type(entry.get('pid')) is not int or not entry.get('identity'):
+        return 0
+    class ProcessMemoryCountersEx2(ctypes.Structure):
+        _fields_ = [('size',ctypes.c_uint32),('faults',ctypes.c_uint32)] + [
+            (name,ctypes.c_size_t) for name in ('peak_ws','ws','peak_paged','paged','peak_nonpaged',
+                                                'nonpaged','pagefile','peak_pagefile','private','private_ws','shared_commit')]
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel.OpenProcess(0x0400 | 0x0010, False, entry['pid']))
+    if not handle:
+        return 0
+    try:
+        data = ProcessMemoryCountersEx2()
+        data.size = ctypes.sizeof(data)
+        if (_windows_identity(handle) == entry['identity'] and hasattr(kernel,'K32GetProcessMemoryInfo')
+                and kernel.K32GetProcessMemoryInfo(handle,ctypes.byref(data),data.size)
+                and 0 < data.private_ws <= data.ws):
+            return data.private_ws // (1024 * 1024)
+        return 0
     finally:
         kernel.CloseHandle(handle)
 
@@ -260,8 +287,8 @@ def verified_descendant(child: dict, ancestor: dict, *, identify=process_identit
         return False
 
 
-def listener_process(port: int) -> dict | None:
-    """Return the exact IPv4 loopback listener's PID/creation/executable on Windows."""
+def listener_pids(port: int, *, include_wildcard=False) -> list[int] | None:
+    """Only a successful Windows table read can prove an empty list."""
     if os.name != 'nt':
         return None
     from ctypes import wintypes
@@ -286,9 +313,16 @@ def listener_process(port: int) -> dict | None:
     for index in range(count):
         row = TcpRow.from_buffer(buffer, offset + index * ctypes.sizeof(TcpRow))
         address = socket.inet_ntoa(struct.pack('<I', row.local_address))
-        if row.state == 2 and socket.ntohs(row.local_port & 0xffff) == port and address == '127.0.0.1':
+        if (row.state == 2 and socket.ntohs(row.local_port & 0xffff) == port
+                and (address == '127.0.0.1' or include_wildcard and address == '0.0.0.0')):
             owners.append(int(row.pid))
-    if len(owners) != 1:
+    return owners
+
+
+def listener_process(port: int) -> dict | None:
+    """Return the exact IPv4 loopback listener's PID/creation/executable on Windows."""
+    owners = listener_pids(port)
+    if not owners or len(owners) != 1:
         return None
     identity = process_identity(owners[0])
     return {'pid': owners[0], 'identity': identity} if identity else None
@@ -527,9 +561,10 @@ class ModelRuntime:
         finally:
             self._resource_sample_lock.release()
 
-    def status(self):
+    def status(self, *, sample_resources=True):
         # Observation must remain fast even if the GPU driver stalls.
-        if self._resource_sample_lock.acquire(blocking=False):
+        from .request_flow import OwnedBackendMetrics
+        if sample_resources and self._resource_sample_lock.acquire(blocking=False):
             threading.Thread(target=self._refresh_status_resources, daemon=True).start()
         resources = self.last_resources
         with self.state_lock:
@@ -541,7 +576,8 @@ class ModelRuntime:
                     self.wide_guard.check()
                 except StackError:
                     alive = False
-            return {"active_model": self.record["model"] if alive else None, "model_ready": bool(alive and self.record.get("ready") is True), "context": self.record["context"] if alive else None, "busy": self.lock.locked(), "operation": self.operation, "resources": resources, "last_error": self.last_error, "models": self.all_models(), "backend_port": self.backend_port, "admission_state": self.admission_state, "supervisor_generation": self.supervisor_generation, "resources_sampled_at": self.resources_sampled_at, "resources_stale": self.resources_stale or self._resource_sample_time is None or self.clock() - self._resource_sample_time > 5}
+            return {"resident_epoch": OwnedBackendMetrics.resident_epoch(self.record) if alive else None,
+                    "active_model": self.record["model"] if alive else None, "model_ready": bool(alive and self.record.get("ready") is True), "context": self.record["context"] if alive else None, "busy": self.lock.locked(), "operation": self.operation, "resources": resources, "last_error": self.last_error, "models": self.all_models(), "backend_port": self.backend_port, "admission_state": self.admission_state, "supervisor_generation": self.supervisor_generation, "resources_sampled_at": self.resources_sampled_at, "resources_stale": self.resources_stale or self._resource_sample_time is None or self.clock() - self._resource_sample_time > 5}
 
     def configure(self, model_id, context):
         self.acquire("configure")
@@ -599,6 +635,10 @@ class ModelRuntime:
                                 'vram_mib': snapshot.get('free_vram_mib') if isinstance(snapshot, dict) else None})
             except RuntimeError as exc:
                 raise ReturnPressureError('Return memory check refused: ' + str(exc), 503) from exc
+        required = ('available_ram_gib', 'free_vram_mib') + (('gpu_utilization_percent',) if startup else ())
+        if (not isinstance(snapshot, dict) or any(type(snapshot.get(k)) not in (int, float)
+                or not math.isfinite(snapshot[k]) or snapshot[k] < 0 for k in required)):
+            raise StackError('Resource telemetry unavailable; no safe admission.', 503)
         self.last_resources = snapshot
         self.resources_sampled_at = datetime.now(timezone.utc).isoformat()
         self.resources_stale = False
@@ -611,6 +651,12 @@ class ModelRuntime:
         limits = resource_limits(resources, trusted, startup=startup)
         minimum_ram = limits["minimum_available_ram_gib"]
         minimum_vram = limits["minimum_free_vram_mib"] + (model["estimated_vram_mib"] if startup else 0)
+        if startup and model.get('backend_kind') == poly.KIND:
+            minimum_ram = max(minimum_ram, poly.COLD_RAM_MIB / 1024)
+            minimum_vram = max(minimum_vram, poly.COLD_VRAM_MIB)
+            if snapshot['available_ram_gib'] < minimum_ram or snapshot['free_vram_mib'] < minimum_vram:
+                raise StackError(f"Unbound startup: RAM {snapshot['available_ram_gib']*1024:,.0f}/{minimum_ram*1024:,.0f} MiB, "
+                                 f"VRAM {snapshot['free_vram_mib']:,}/{minimum_vram:,} MiB free/needed.", 503)
         if snapshot["available_ram_gib"] < minimum_ram or snapshot["free_vram_mib"] < minimum_vram:
             raise StackError(f"Resource reserve failed: need {minimum_ram} GiB available RAM and {minimum_vram} MiB free VRAM; have {snapshot['available_ram_gib']} GiB and {snapshot['free_vram_mib']} MiB.", 503)
         if startup and snapshot.get("gpu_utilization_percent", 100) > resources.get("maximum_startup_gpu_utilization_percent", 92):
@@ -641,7 +687,15 @@ class ModelRuntime:
                     or meta.get('weight') != poly.PINS[poly.WEIGHT] or meta.get('pid') != self.child.pid
                     or type(meta.get('worker_pid')) is not int or meta['worker_pid'] <= 0):
                 raise StackError('PolyStrata health attestation failed.',503)
+            pid = meta['worker_pid']
+            identity = self.identify(pid)
+            native_worker = {'pid':pid, 'identity':identity}
+            if (not identity or identity['executable'] != os.path.normcase(model['engine'])
+                    or process_parent_pid(pid) != self.child.pid
+                    or self.record.get('native_worker',native_worker) != native_worker):
+                raise StackError('PolyStrata native process identity changed.',503)
             self._verify_native_owner()
+            self.record['native_worker'] = native_worker
 
     def _verify_native_owner(self):
         record,child = self.record,self.child
@@ -709,7 +763,7 @@ class ModelRuntime:
             if child.poll() is None and self.identify(child.pid) == entry['identity']:
                 child.terminate()  # Original process handle, not a PID-based kill.
 
-    def _start(self, model, context, *, return_guard=False):
+    def _start(self, model, context, *, return_guard=False, require_listener=False):
         if self._listener_present():
             raise StackError("Backend port is occupied by an unowned listener. Nothing was stopped.", 409)
         for field in ("engine", "path", "mmproj"):
@@ -811,7 +865,7 @@ class ModelRuntime:
                     if low_resource_samples >= 2:
                         raise StackError("Resource reserve stayed below the safe floor during model loading; the new owned process was stopped.", 503)
                 try:
-                    if (guard is not None or native) and listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
+                    if (require_listener or guard is not None or native) and listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
                         self.sleep(.25)
                         continue
                     self._check_health(model, context)
@@ -831,8 +885,8 @@ class ModelRuntime:
             with self.state_lock:
                 if guard is not None:
                     guard.check()
-                    if listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
-                        raise StackError('Widened Inkling listener changed before readiness.',503)
+                if (guard is not None or require_listener) and listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
+                    raise StackError('Inkling listener changed before readiness.',503)
                 self.record['ready'] = True
                 atomic_json(self.state_dir / "owned-model.json", self.record)
         except Exception:
@@ -892,7 +946,7 @@ class ModelRuntime:
             if context is not None:
                 context = self._context(model, context)
             self.ensure_loaded(model_id, context)
-            if context is not None:
+            if context is not None and model.get('backend_kind') != poly.KIND:
                 with self.state_lock:
                     self.overrides["models"][model_id] = context
                     atomic_json(self.state_dir / "overrides.json", self.overrides)
