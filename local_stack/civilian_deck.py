@@ -16,10 +16,10 @@ from rich.table import Table
 from rich.text import Text
 
 from .civilian_admission import compact_session, require_memory, require_stopped
-from .civilian_profiles import (BALANCED_MODEL, BALANCED_PROFILE, CATALOG, COMPACT_BACKEND,
+from .civilian_profiles import (BALANCED_MODEL, BALANCED_PROFILE, CATALOG, CLASSIC_PRESET, COMPACT_BACKEND,
                                 COMPACT_INPUT, COMPACT_MODEL, COMPACT_OUTPUT, COMPACT_TOTAL,
                                 POLY_BACKEND, POLY_CONTEXT, POLY_MODEL, POLY_OUTPUT, POLY_PROFILE, POLY_TITLE,
-                                classic_contexts, deck_catalog, digest, managed_compact_catalog, preview, read_catalog)
+                                classic_contexts, configuration, deck_catalog, digest, managed_compact_catalog, preview, read_catalog)
 from .civilian_monitor import ruled_trace
 from .resource_history import COLORS, ResourceHistory, utc_timestamp
 
@@ -178,7 +178,21 @@ def _poly_gateway(status):
     return gateway
 
 
-def _poly_source(lifecycle):
+CLASSIC_MODEL = 'inkling2-mini-long'
+
+
+def _switchable(gateway):
+    if (not gateway or type(gateway.get('inkling_transition')) is not int
+            or gateway.get('inkling_transition') != 1 or gateway.get('busy') is not False):
+        return False
+    rows = [r for r in gateway['models'] if isinstance(r,dict) and r.get('id')==CLASSIC_MODEL]
+    return (len(rows)==1 and rows[0].get('context')==POLY_CONTEXT and rows[0].get('max_output_tokens')==POLY_OUTPUT
+            and rows[0].get('context_verified') is True and rows[0].get('backend_kind','llama.cpp')=='llama.cpp'
+            and gateway.get('active_model') in (CLASSIC_MODEL,POLY_MODEL)
+            and gateway.get('context')==POLY_CONTEXT and gateway.get('model_ready') is True)
+
+
+def _poly_source(lifecycle, *, switching=False):
     """Independent, read-only recheck for the exact existing canonical owner."""
     from .civilian_balanced_deck import PORT
     from .runtime import listener_process
@@ -199,25 +213,38 @@ def _poly_source(lifecycle):
             or 'active_model' not in gateway or source['model'] != gateway['active_model']
             or 'context' not in gateway or source['context'] != gateway['context']):
         raise RuntimeError('Gateway source changed; no action sent.')
+    if switching and (status.get('busy') is not False or not _switchable(gateway)):
+        raise RuntimeError('Wait for a verified idle 150,016 Inkling worker before switching.')
     if source['model'] == POLY_MODEL and source['context'] == POLY_CONTEXT and gateway.get('model_ready') is True and (
             isinstance(source['instance'], str) and source['instance']):
         return source
-    # Keep this narrow until the canonical API can atomically compare a non-empty source under the load lock.
-    if (source['model'] is not None or source['context'] is not None or source['instance'] is not None
+    if (_switchable(gateway) and source['model']==CLASSIC_MODEL and status.get('busy') is False
+            and isinstance(source['instance'],str) and source['instance']):
+        return source
+    exited = (gateway.get('inkling_transition')==1 and isinstance(source['instance'],str)
+              and source['instance'].startswith('exited:'))
+    if (source['model'] is not None or source['context'] is not None or (source['instance'] is not None and not exited)
             or gateway.get('model_ready') is not False or status.get('busy') is not False or gateway.get('busy') is not False):
-        raise RuntimeError('PolyStrata requires a verified empty, idle managed gateway; no swap requested.')
+        raise RuntimeError('Use an idle empty gateway or stock Classic at 150,016. No action sent.')
     return source
 
 
-def _poly_load(lifecycle, reviewed):
-    """Load only an empty reviewed generation; never stop or start a supervisor."""
-    if reviewed['model'] is not None or _poly_source(lifecycle) != reviewed:
-        raise RuntimeError('Reviewed empty owner changed; no load sent.')
-    lifecycle.client.load_fresh(POLY_MODEL, POLY_CONTEXT, reviewed['generation'])
+def _poly_load(lifecycle, reviewed, target=POLY_MODEL):
+    """Recheck a confirmed operation. Never use generic Load or restart a supervisor."""
+    pairs = ((None,POLY_MODEL),(CLASSIC_MODEL,POLY_MODEL),(POLY_MODEL,CLASSIC_MODEL))
+    if (reviewed['model'],target) not in pairs or _poly_source(lifecycle,switching=reviewed['model'] is not None) != reviewed:
+        raise RuntimeError('Reviewed owner changed; no load sent.')
+    if reviewed['instance'] is None:
+        lifecycle.client.load_fresh(POLY_MODEL, POLY_CONTEXT, reviewed['generation'])
+        receipt = None
+    else:
+        receipt = lifecycle.client.inkling_transition(reviewed,target)
     actual = _poly_source(lifecycle)
-    if actual['generation'] != reviewed['generation'] or actual['model'] != POLY_MODEL:
-        raise RuntimeError('PolyStrata load not verified; check owner status before manually retrying.')
-    return f'{POLY_TITLE} ready · exact managed owner verified.'
+    if (actual['generation'] != reviewed['generation'] or actual['model'] != target
+            or reviewed['instance'] is not None and receipt != actual):
+        raise RuntimeError('Load not verified; check owner status before manually retrying.')
+    title = POLY_TITLE if target==POLY_MODEL else 'Inkling Classic'
+    return f'{title} ready · exact managed owner verified.'
 
 
 class RelayDeck:
@@ -230,6 +257,10 @@ class RelayDeck:
         self.choices = [p for p in self.view_catalog['profiles'] if p.get('repository_id') in (None, repository)]
         self.presets = {p['preset_id']: p for p in self.view_catalog['presets']}
         self.selection = preview(self.view_catalog, profile, preset, repository=repository)
+        # Personal is a save mode, not a different backend. Cache the trusted
+        # recipe, not an authorization decision, so redraws never read files.
+        self._stock = {p['preset_id']:p for p in read_catalog(CATALOG)['presets'] if p['preset_id'] in (POLY_MODEL,CLASSIC_PRESET)}
+        self._catalog_source_ok = self._trusted_catalog()
         self.status = {}
         self.poll_started = None
         self.history = ResourceHistory(max_points=256, window_seconds=20, fresh_seconds=2.5)
@@ -246,6 +277,24 @@ class RelayDeck:
     @property
     def profile(self):
         return next(p for p in self.choices if p['profile_id'] == self.selection['profile_id'])
+
+    def _trusted_catalog(self):
+        from .civilian_personal import PersonalCatalog
+        if self.catalog_path == CATALOG.resolve():
+            return True
+        if not isinstance(self.personal,PersonalCatalog) or self.personal.seed != CATALOG.resolve():
+            return False
+        current = self.personal.latest()
+        return (not current.is_symlink() and current.resolve() == self.catalog_path
+                and self.catalog_path.parent == self.personal.directory.resolve())
+
+    def _stock_inkling(self, *, recheck=False):
+        pid = self.selection['preset_id']
+        stock = self._stock.get(pid)
+        return (self._catalog_source_ok and (not recheck or self._trusted_catalog())
+                and self.profile['profile_id'] == POLY_PROFILE and stock is not None and self.presets.get(pid)==stock
+                and self.selection['requested_configuration'] == configuration(stock)
+                and 'require' not in self.selection['preferences']['criteria'].values())
 
     def key(self, key, now=None):
         now = now or datetime.now(timezone.utc)
@@ -294,15 +343,22 @@ class RelayDeck:
         if self.selection['requested_configuration']['backend_kind'] == POLY_BACKEND and key in ('enter','m','a','b','s','w','v','y'):
             self.pending = None
             if key != 'enter':
-                self.notice = 'PolyStrata: Enter reviews Load only; swaps and other deck actions are unsupported.'
+                self.notice = 'Use Enter to review Load or a stock Classic switch.'
                 return
             if self.comparison is not None:
                 return
-            if self.personal is not None or self.catalog_path != CATALOG.resolve() or self.profile['profile_id'] != POLY_PROFILE:
-                self.notice = 'PolyStrata Load is available only through the built-in Watson catalog.'
+            if not self._stock_inkling(recheck=True):
+                self.notice = 'Use the unmodified Watson preset without required fit constraints. No action sent.'
                 return
             if not fresh(self.poll_started,now) or _poly_gateway(self.status) is None:
                 self.notice = 'PolyStrata offline or unverified · wait for an authenticated managed gateway to advertise it.'
+                return
+            gateway = self._gateway()
+            if gateway.get('busy') is not False and gateway.get('active_model') != POLY_MODEL:
+                self.notice = 'Gateway busy. Wait for the current operation to finish.'
+                return
+            if gateway.get('active_model') not in (None,POLY_MODEL) and not _switchable(gateway):
+                self.notice = 'Switch requires idle stock Classic at 150,016 and an updated gateway.'
                 return
             return 'poly-review-load'
         if self.selection['requested_configuration']['backend_kind'] == COMPACT_BACKEND and key in ('enter','s','m','a','b','w','v','y'):
@@ -324,7 +380,7 @@ class RelayDeck:
             try:
                 compact_session(self.selection)
                 if self._gateway().get('active_model') == POLY_MODEL:
-                    raise RuntimeError('PolyStrata source swaps are not supported in this Deck.')
+                    raise RuntimeError('From Unbound, use Enter on Watson → Classic 150,016.')
                 if not fresh(self.poll_started,now) or not self._gateway() or self.status.get('busy') is not False:
                     raise RuntimeError('No fresh idle shared source. Use Enter only if the stack is already stopped.')
                 self.notice = 'Opening switch review; no release until you type SWITCH.'
@@ -342,6 +398,11 @@ class RelayDeck:
                 return
             if not fresh(self.poll_started,now):
                 self.notice = 'Wait for a fresh registry poll before reviewing the managed switch.'
+                return
+            if self._gateway().get('active_model')==POLY_MODEL:
+                if self._stock_inkling(recheck=True) and _switchable(_poly_gateway(self.status)):
+                    return 'poly-review-classic'
+                self.notice = 'From Unbound, select Watson → stock Classic 150,016 on an idle updated gateway.'
                 return
             return 'open-shared-controls'  # Internal token for a shared destination, not an implicit launch.
         if key in ('enter', 'm', 'a', 'b', 'w', 'y'):
@@ -485,6 +546,9 @@ class RelayDeck:
         if not (isinstance(flow, dict) and flow.get('generation') == gw['supervisor_generation']
                 and fresh(utc_timestamp(flow.get('observed_at')), now)):
             flow = {}
+        metric = flow.get('backend')
+        if isinstance(metric,dict) and ('resident_epoch' in gw and metric.get('epoch') != gw['resident_epoch']):
+            flow = {**flow, 'backend':{}}
         owners = []
         compact = s.get('compact_owner')
         compact_ready = (isinstance(compact, dict) and bool(compact.get('generation'))
@@ -509,7 +573,9 @@ class RelayDeck:
         legacy_ready = ('model_ready' not in gw and metric.get('model') == model
                         and metric.get('context') == context and bool(metric))
         if model == POLY_MODEL:
-            if _poly_gateway(s) is not None and gw.get('model_ready') is True and context == POLY_CONTEXT:
+            if (_poly_advertised(gw) and s.get('direct') is False and gw.get('model_ready') is True
+                    and context == POLY_CONTEXT and s.get('compact_owner') is None and not balanced_ready
+                    and s.get('direct_listener_unverified') is not True):
                 busy = gw.get('busy')
                 activity = 'busy' if busy is True else 'idle' if busy is False else 'slot unknown'
                 owners.append(ServedModel(POLY_MODEL, POLY_BACKEND, POLY_CONTEXT, activity, max_output=POLY_OUTPUT))
@@ -562,6 +628,7 @@ class RelayDeck:
         flow = observed.shared_flow or {}
         selected = self.selection['requested_configuration']['backend_kind']
         actual = [r.backend for r in observed.models]
+        shared = next((r for r in observed.models if r.backend in ('llama.cpp',POLY_BACKEND)),None)
         if observed.gateway and not any(r in actual for r in ('llama.cpp', POLY_BACKEND)):
             gateway = self._gateway()
             actual.append('shared-gateway' if gateway.get('active_model') == POLY_MODEL or _poly_advertised(gateway)
@@ -572,7 +639,9 @@ class RelayDeck:
         routes = [render_route_view(preview if i == 0 else None, width=max(12, width-4), actual_backend=backend,
                                    balanced_ready=backend == 'balanced-loopback', compact_ready=backend == COMPACT_BACKEND,
                                    balanced_flow=observed.balanced_flow, observed_shared_route=flow.get('route'),
-                                   shared_route_fresh_verified=bool(flow), shared_flow=flow,
+                                    shared_route_fresh_verified=bool(flow), shared_flow=flow,
+                                    shared_model=shared.model_id if shared else None,
+                                    shared_epoch=self._gateway().get('resident_epoch'),now=now,
                                    activity_phase=int(now.timestamp()*4), preview_hops=False)
                   for i, backend in enumerate(actual)]
         metric = _verified_backend_metric(flow, now)
@@ -589,7 +658,7 @@ class RelayDeck:
                 return Group(banner)  # No actual hops; the selected preset stays visible separately.
             brief = []
             for route in routes:
-                for line in route.renderables[:1] if terse else route.renderables:
+                for line in route.renderables:
                     brief.append(Text(line.plain.replace('\n↳ ', ' → '), style=line.style,
                                       no_wrap=True, overflow='ellipsis'))
             return Group(banner, *brief)
@@ -637,12 +706,20 @@ class RelayDeck:
         live = serving.models
         ready = any(model.backend == backend for model in live)
         suffix = '   G graphs   Q detach'
-        if backend == COMPACT_BACKEND:
+        if self._gateway().get('active_model')==POLY_MODEL and backend in ('llama.cpp',COMPACT_BACKEND):
+            selected = ('Enter review SWITCH to Classic' if now and fresh(self.poll_started,now)
+                        and self._stock_inkling() and _switchable(_poly_gateway(self.status))
+                        else 'From Unbound: idle Watson Classic 150,016 only')
+        elif backend == COMPACT_BACKEND:
             selected = 'Enter review managed switch' + ('   S review graceful drain' if ready else '')
         elif backend == POLY_BACKEND:
             gateway = _poly_gateway(self.status) if now is not None and fresh(self.poll_started,now) else None
             if ready:
-                selected = 'Verified resident · no swap controls'
+                selected = 'Already serving' + (' · select Classic to review SWITCH' if _switchable(gateway) else '')
+            elif not self._stock_inkling():
+                selected = 'Preview only · use the unmodified Watson preset without required fit constraints'
+            elif _switchable(gateway):
+                selected = 'Enter review SWITCH from Classic'
             elif gateway and gateway.get('active_model') is None and gateway.get('busy') is False:
                 selected = 'Enter review Load · existing empty managed gateway only'
             else:
@@ -667,6 +744,8 @@ class RelayDeck:
             return 'G graphs   Q detach   ' + primary + selected
         secondary = ('   M measure   E history   R rank   D depth trials   H handoff check   A find fit   B try exact'
                      '   P edit profile   W background   V detached owner' if backend == 'strata-native' else '')
+        if self.personal and backend!='strata-native' and self.profile['profile_id'] != BALANCED_PROFILE:
+            secondary += '   P edit profile'
         return '← → profile   ↑ ↓ preset   ' + ('L live preset   ' if live else '') + selected + suffix + '   T chart mode' + secondary
 
     def _shelf(self, width, live):
@@ -689,7 +768,7 @@ class RelayDeck:
             Text(' → '.join(f'{key}: {modes[key]}' for key in preferences['priority_order']), style='dim'),
             *([Text('195,584 total · 175,000 input · 20,000 output. Fixed allocation; no fallback.')] if cfg['backend_kind'] == COMPACT_BACKEND else []),
             Text('When ready: qwen4-stock-catalog:qwen4-compact-stock is standalone text. For an image, select watson-compact-agent:qwen4-compact-agent only if the vision bundle is mounted; attach one opaque 128×128 RGB PNG.' if cfg['backend_kind'] == COMPACT_BACKEND
-                 else 'Load only into an empty managed gateway · no swap or auto-start' if cfg['backend_kind'] == POLY_BACKEND
+                  else 'Enter: LOAD if empty · SWITCH from idle Classic 150,016 · no auto-start' if cfg['backend_kind'] == POLY_BACKEND
                  else 'Existing service only · no placement telemetry shown' if cfg['backend_kind'] == 'balanced-loopback'
                  else 'Local fit: unknown · no deployment binding', style='dim' if cfg['backend_kind'] in ('balanced-loopback', COMPACT_BACKEND) else 'yellow')))
         if width < 78:
@@ -927,33 +1006,42 @@ def show(deck, lifecycle, console, snapshot=False):
             if confirmed and compact_worker is not None:
                 deck.notice = 'Owner control already pending; no second action sent.'
                 confirmed = None
-            if confirmed == 'poly-review-load':
+            if confirmed in ('poly-review-load','poly-review-classic'):
+                target = CLASSIC_MODEL if confirmed=='poly-review-classic' else POLY_MODEL
                 confirmed = None
                 live.stop()
                 try:
+                    from .registry import StackError
                     reviewed = _poly_source(lifecycle)
-                    if reviewed['model'] == POLY_MODEL:
-                        deck.notice = f'Already serving: {POLY_TITLE}. Nothing changed.'
+                    title = POLY_TITLE if target==POLY_MODEL else 'Inkling Classic'
+                    if reviewed['model'] == target:
+                        deck.notice = f'Already serving: {title}. Nothing changed.'
+                    elif reviewed['model'] != deck._gateway().get('active_model') or reviewed['generation'] != deck.status.get('generation'):
+                        deck.notice = 'Source changed. Review the refreshed gateway before continuing.'
                     else:
+                        verb = 'SWITCH' if reviewed['model'] else 'LOAD'
+                        source = {CLASSIC_MODEL:'Inkling Classic', POLY_MODEL:POLY_TITLE,
+                                  None:'Exited Unbound worker' if reviewed['instance'] else 'Empty managed gateway'}[reviewed['model']]
+                        warning = 'Releases the idle model. Failed startup can leave the gateway empty.\n' if verb=='SWITCH' else ''
                         with keys.cooked():
-                            approved = input(f'Empty managed gateway → {POLY_TITLE} (150,016). Type LOAD: ') == 'LOAD'
+                            approved = input(f'{source} → {title} (150,016).\n{warning}Type {verb}: ') == verb
                         if not approved:
-                            deck.notice = 'Load cancelled. No owner action sent.'
+                            deck.notice = 'Cancelled. No owner action sent.'
                         else:
-                            def poly_action(reviewed=reviewed):
+                            def poly_action(reviewed=reviewed,target=target):
                                 try:
-                                    compact_results.put(_poly_load(lifecycle, reviewed))
+                                    compact_results.put(_poly_load(lifecycle, reviewed,target))
+                                except StackError as exc:
+                                    compact_results.put(f'Watson: {exc}')
                                 except Exception:
-                                    compact_results.put('PolyStrata load not verified. Check owner status before any manual retry.')
+                                    compact_results.put('Load not verified. Check owner status before any manual retry.')
                             compact_worker = threading.Thread(target=poly_action, daemon=False)
                             compact_worker.start()
-                            deck.notice = 'PolyStrata load in progress · no switch, force or automatic retry.'
+                            deck.notice = f'{verb} in progress · no force or automatic retry.'
                 except (EOFError,KeyboardInterrupt):
                     deck.notice = 'Load cancelled. No owner action sent.'
                 except RuntimeError as exc:
-                    from .registry import StackError
-                    deck.notice = ('PolyStrata Load refused by the managed gateway.' if isinstance(exc,StackError)
-                                   else f'PolyStrata review refused: {exc}')
+                    deck.notice = f'Watson review refused: {exc}'
                 except Exception:
                     deck.notice = 'PolyStrata gateway verification failed; no load sent.'
                 finally:
@@ -967,7 +1055,7 @@ def show(deck, lifecycle, console, snapshot=False):
                 try:
                     plan = observe(lifecycle, deck.selection['requested_configuration'])
                     if getattr(getattr(plan,'source',None),'model',None) == POLY_MODEL:
-                        deck.notice = 'PolyStrata source swaps are not supported in this Deck.'
+                        deck.notice = 'Re-select Watson → Classic 150,016 to review a switch from Unbound.'
                     elif plan.already_serving:
                         deck.notice = f'Already serving: {plan.describe()}. Nothing changed.'
                     else:

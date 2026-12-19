@@ -4,13 +4,15 @@ from contextlib import ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from rich.console import Console
-from local_stack.civilian_deck import RelayDeck, _poly_load, _poly_source, last_resort_target, show
+from local_stack.civilian_deck import CLASSIC_MODEL, RelayDeck, _poly_load, _poly_source, last_resort_target, show
+from local_stack.civilian_personal import PersonalCatalog, revise
 from local_stack.civilian_profiles import CATALOG, POLY_BACKEND, POLY_CONTEXT, POLY_MODEL, POLY_OUTPUT, preview, read_catalog
 
 ROOT = Path(__file__).resolve().parents[1]  # path spelling only; no owner files read
@@ -19,6 +21,7 @@ ROW = {'id':POLY_MODEL, 'backend_kind':POLY_BACKEND, 'context':POLY_CONTEXT,
        'max_output_tokens':POLY_OUTPUT, 'input':['text','image']}
 EMPTY = {'generation':GEN,'model':None,'context':None,'instance':None,'direct':False}
 READY = {**EMPTY,'model':POLY_MODEL,'context':POLY_CONTEXT,'instance':'b' * 64}
+CLASSIC = {**READY,'model':CLASSIC_MODEL,'instance':'c' * 64}
 
 
 def owner(*, ready=False, busy=False):
@@ -29,11 +32,19 @@ def owner(*, ready=False, busy=False):
             'direct':False,'registry_path':str(ROOT/'config/models.json'),'gateway_status':g}
 
 
+def pair(source):
+    state=owner(ready=True)
+    gateway=state['gateway_status']
+    gateway.update(inkling_transition=1,active_model=source['model'])
+    gateway['models'].append(dict(id=CLASSIC_MODEL,context=POLY_CONTEXT,context_verified=True,max_output_tokens=POLY_OUTPUT))
+    return state
+
+
 def fake_life(status, source=None):
     return SimpleNamespace(runtime_root=ROOT, registry_path=ROOT/'config/models.json', state_dir=ROOT/'.runtime/local-stack',
         status=Mock(return_value=status), port_probe=Mock(return_value=False),
         client=SimpleNamespace(base_url='http://127.0.0.1:4141',
-            managed_swap_source=Mock(return_value=deepcopy(EMPTY if source is None else source)), load_fresh=Mock(),
+            managed_swap_source=Mock(return_value=deepcopy(EMPTY if source is None else source)), load_fresh=Mock(),inkling_transition=Mock(),
             load=Mock(side_effect=AssertionError('unguarded Load called')), stop_stack=Mock(side_effect=AssertionError('stop called'))),
         start_fresh=Mock(side_effect=AssertionError('start called')))
 
@@ -91,6 +102,60 @@ class PolyDeckTests(unittest.TestCase):
         self.assertIsNone(self.deck.key('enter',self.now+timedelta(seconds=7)))
         self.assertIsNone(self.deck.key('s',self.now))
         self.deck.catalog_path=ROOT/'alternate.json'
+        self.assertIsNone(self.deck.key('enter',self.now))
+
+    def test_personal_seed_and_saved_preferences_use_same_review_without_writes(self):
+        with TemporaryDirectory() as tmp:
+            store=PersonalCatalog(tmp)
+            for saved in (False, True):
+                if saved:
+                    prefs=deepcopy(self.deck.profile['preferences'])
+                    prefs['priority_order'].reverse()
+                    draft=revise(self.catalog,'watson',POLY_MODEL,preferences=prefs)
+                    store.save(CATALOG,self.catalog,draft,profile='watson')
+                path=store.latest()
+                deck=RelayDeck(read_catalog(path),'watson',POLY_MODEL,catalog_path=path,personal=store)
+                deck.observe(owner(),self.now)
+                self.assertIn('Enter review Load',deck._actions(deck._serving(self.now),now=self.now))
+                self.assertEqual(deck.key('enter',self.now),'poly-review-load',str(deck.notice))
+                self.assertEqual(store.latest(),path)
+                self.assertEqual(read_catalog(path),deck.catalog)
+                self.assertIsNone(deck.key('enter',self.now+timedelta(seconds=7)))
+                self.assertIsNone(deck.key('s',self.now))
+
+    def test_untrusted_or_renamed_personal_presets_never_offer_load(self):
+        with TemporaryDirectory() as tmp:
+            store=PersonalCatalog(tmp)
+            renamed=deepcopy(self.catalog)
+            next(r for r in renamed['presets'] if r['preset_id']==POLY_MODEL)['title']='Other model'
+            path=store.save(CATALOG,self.catalog,renamed,profile='watson')
+            for data,source,personal in [(renamed,path,store),(self.catalog,path,None),
+                                         (self.catalog,Path(tmp)/'other.json',store)]:
+                deck=RelayDeck(data,'watson',POLY_MODEL,catalog_path=source,personal=personal)
+                deck.observe(owner(),self.now)
+                self.assertIsNone(deck.key('enter',self.now))
+                self.assertNotIn('Enter review Load',deck._actions(deck._serving(self.now),now=self.now))
+
+    def test_personal_keyboard_requires_literal_load_and_never_swaps(self):
+        with TemporaryDirectory() as tmp:
+            self.deck=RelayDeck(self.catalog,'watson',POLY_MODEL,personal=PersonalCatalog(tmp))
+            life=fake_life(owner()); answer=Mock(return_value='y')
+            self.terminal(iter(['enter','q']),answer,life)
+            answer.assert_called_once(); life.client.load_fresh.assert_not_called()
+            life=fake_life(owner(ready=True),READY); answer=Mock(return_value='LOAD')
+            self.terminal(iter(['enter','q']),answer,life)
+            answer.assert_not_called(); life.client.load_fresh.assert_not_called()
+
+    def test_unavailable_catalog_and_busy_owners_do_not_offer_an_action(self):
+        with TemporaryDirectory() as tmp:
+            store=PersonalCatalog(tmp)
+            deck=RelayDeck(self.catalog,'watson',POLY_MODEL,catalog_path=Path(tmp)/'00000001.json',personal=store)
+            deck.observe(owner(),self.now)
+            self.assertIsNone(deck.key('enter',self.now))
+        self.deck.observe(owner(busy=True),self.now)
+        self.assertIsNone(self.deck.key('enter',self.now))
+        self.deck.observe(owner(),self.now)
+        self.deck.selection['preferences']['criteria']['input_context']='require'
         self.assertIsNone(self.deck.key('enter',self.now))
 
     def test_managed_route_and_counters_require_a_matching_fresh_generation(self):
@@ -183,6 +248,87 @@ class PolyDeckTests(unittest.TestCase):
         life=fake_life(owner(ready=True),READY); answer=Mock()
         self.terminal(iter(['enter','q']),answer,life)
         answer.assert_not_called(); life.client.load_fresh.assert_not_called()
+
+    def test_confirmed_inkling_switch_both_ways_requires_switch_not_load(self):
+        for before,after,preset in ((READY,CLASSIC,'inkling-classic-150k'),(CLASSIC,READY,POLY_MODEL)):
+            self.deck=RelayDeck(self.catalog,'watson',preset)
+            life=fake_life(pair(before),before); done=threading.Event()
+            answer=Mock(return_value='LOAD')
+            self.terminal(iter(['enter','q']),answer,life)
+            self.assertIn('Type SWITCH:',answer.call_args.args[0]); life.client.inkling_transition.assert_not_called()
+            def transition(*_):
+                life.status.return_value=pair(after); life.client.managed_swap_source.return_value=after
+                done.set();return after
+            def keys():
+                yield 'enter'; self.assertTrue(done.wait(2));yield 'q'
+            life.client.inkling_transition.side_effect=transition
+            self.terminal(keys(),lambda _:'SWITCH',life)
+            life.client.inkling_transition.assert_called_once_with(before,after['model'])
+            life.client.load_fresh.assert_not_called();life.client.stop_stack.assert_not_called()
+
+    def test_switch_review_is_pinned_to_source_and_receipt(self):
+        busy=pair(READY);busy['busy']=True;busy['gateway_status']['busy']=True
+        life=fake_life(busy,READY)
+        with self.assertRaisesRegex(RuntimeError,'idle'): _poly_load(life,READY,CLASSIC_MODEL)
+        life.client.inkling_transition.assert_not_called()
+        life=fake_life(pair(CLASSIC),CLASSIC); reviewed=_poly_source(life)
+        life.client.managed_swap_source.return_value=dict(CLASSIC,instance='changed')
+        with self.assertRaisesRegex(RuntimeError,'changed'): _poly_load(life,reviewed)
+        life.client.inkling_transition.assert_not_called()
+        life.client.managed_swap_source.return_value=CLASSIC
+        def transition(*_):
+            life.status.return_value=pair(READY);life.client.managed_swap_source.return_value=READY
+            return dict(READY,instance='other')
+        life.client.inkling_transition.side_effect=transition
+        with self.assertRaisesRegex(RuntimeError,'not verified'): _poly_load(life,reviewed)
+        life.client.inkling_transition.assert_called_once();life.client.load_fresh.assert_not_called()
+
+    def test_stale_worker_uses_reviewed_recovery_only(self):
+        state=owner();state['gateway_status']['inkling_transition']=1
+        exited=dict(EMPTY,instance='exited:'+'c'*64);life=fake_life(state,exited)
+        def transition(*_):
+            life.status.return_value=pair(READY); life.client.managed_swap_source.return_value=READY
+            return READY
+        life.client.inkling_transition.side_effect=transition
+        self.assertIn('ready',_poly_load(life,_poly_source(life)))
+        life.client.inkling_transition.assert_called_once_with(exited,POLY_MODEL)
+        life.client.load_fresh.assert_not_called();life.client.stop_stack.assert_not_called()
+
+    def test_traffic_stays_visible_between_polls_without_misattributing_old_workers(self):
+        from local_stack.request_flow import RequestFlow
+        for source in (READY,CLASSIC):
+            state=pair(source);gw=state['gateway_status'];epoch='a'*16;gw['resident_epoch']=epoch
+            clock=[0]; flow=RequestFlow(GEN,clock=lambda:clock[0],utc=lambda:self.now.isoformat())
+            r=flow.begin('inference');flow.describe(r,source['model'],True);flow.accept(r);flow.bind_worker(r,epoch)
+            def display(width=120,age=0):
+                self.deck.observe(state,self.now)
+                stream=StringIO();Console(file=stream,width=width,color_system=None).print(self.deck._path(self.now+timedelta(seconds=age),width,compact=width<100))
+                return stream.getvalue()
+            flow.stage(r,'streaming');gw['request_flow']=flow.snapshot()
+            self.assertIn('Active · gateway inference · streaming',display())
+            self.assertIn('Active · inference',display(40))
+            clock[0]=.05;flow.finish(r,'completed');gw['request_flow']=flow.snapshot()
+            for width in (40,55,80,120):
+                self.assertIn('request completed 1s ago',display(width,1))
+                self.assertNotIn('Active',display(width,1))
+            self.assertNotIn('ago',display(age=5))
+            for change in (dict(model='different'),dict(kind='benchmark'),dict(admitted=False),
+                           dict(ended_at=(self.now+timedelta(seconds=3)).isoformat()),dict(worker_epoch='other')):
+                gw['request_flow']=flow.snapshot();gw['request_flow']['recent'][0].update(change)
+                self.assertNotIn('ago',display())
+            gw['request_flow']=flow.snapshot();gw['resident_epoch']='restarted'
+            gw['request_flow']['backend']=dict(stale=False,epoch=epoch,generated_tokens_total=77,source='authenticated_metrics',observed_at=self.now.isoformat())
+            self.assertNotIn('ago',display());self.assertNotIn('77 tokens',display())
+            gw['request_flow']['generation']='wrong';self.assertNotIn('posts',display())
+
+    def test_no_native_claim_while_loading_but_gateway_activity_survives(self):
+        state=owner(busy=True);gw=state['gateway_status']
+        gw['request_flow']=dict(generation=GEN,route='headroom_litellm',observed_at=self.now.isoformat(),
+            nodes={'gateway':dict(source='observed',state='active')},active=[dict(kind='benchmark',stage='benchmark')])
+        self.deck.observe(state,self.now)
+        stream=StringIO();Console(file=stream,width=120,color_system=None).print(self.deck._path(self.now,120))
+        text=stream.getvalue(); self.assertIn('Active · gateway benchmark',text)
+        self.assertNotIn('[Headroom]',text);self.assertNotIn('[PolyStrata]',text)
 
     def test_keyboard_exact_confirmation_dispatches_once_off_ui_thread(self):
         life=fake_life(owner()); ui_thread=threading.get_ident(); called=[]; done=threading.Event()
