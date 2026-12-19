@@ -73,6 +73,12 @@ it only after the existing request finishes. Busy requests return a conflict
 rather than interrupting work. This stack is loopback-only and separate from
 Hermes, ZeroTier and the legacy Watson launchers below.
 
+**Optional: [Inkling Unbound Fast · PolyStrata](docs/knowledge/inkling-unbound-fast-r43.md)**
+appears first in the Watson tab of Relay Deck. It is a separately staged,
+supervised Windows recipe, not a change to the Classic default. The guide
+covers the 90K comparison, the 150K allocation, DSH summary limits, the
+native decode/KV meter and how to opt out.
+
 ```powershell
 # Stage isolated Python dependencies and the Inkling 150K / 100K vision engine
 .\scripts\windows\Install-LocalModelRuntime.ps1 -EngineBuild b12651
