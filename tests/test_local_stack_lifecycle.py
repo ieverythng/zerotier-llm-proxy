@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from local_stack.client import StackClient
@@ -63,6 +63,50 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(Path(self.spawn.call_args.args[0][0]), self.root / '.runtime/local-model-deps/tui-rich15.0.0/Scripts/python.exe')
         self.assertIn('--serve', self.spawn.call_args.args[0])
         self.assertIn('--registry', self.spawn.call_args.args[0])
+
+    def test_return_requires_planned_predecessor_and_independent_ready_observation(self):
+        from local_stack.handoff_return import make_ticket
+        source=dict(instance='old',model='fixture',context=8192,configuration_stamp='stamp',route='headroom_litellm',generation='old-gen')
+        ticket=make_ticket(source,'local-fixture-key');(self.state/'control.token').write_text('local-fixture-key')
+        predecessor={'status':'stopped','planned_stop':True,'generation':'old-gen','registry_path':str(self.registry),'direct':False}
+        with self.assertRaises(StackError):self.lifecycle.restore_handoff(ticket)
+        self.spawn.assert_not_called();(self.state/'supervisor.json').write_text(json.dumps(predecessor))
+        def spawn(command,**kwargs):
+            record=self.seed_ready();record.update(return_id=ticket['return_id'],released_generation='old-gen')
+            self.assertIn(ticket['return_id'],command); self.assertNotIn(ticket['seal'],command)
+            (self.state/'supervisor.json').write_text(json.dumps(record))
+            self.client.status.return_value.update(active_model='fixture',context=8192,model_ready=True,gateway_process=record['children'][0])
+            return Mock(pid=record['pid'],poll=Mock(return_value=None))
+        self.spawn.side_effect=spawn
+        fresh=dict(source,protocol='watson.handoff_source/v2',instance='new',generation='generation-1',seal='fixture')
+        self.client.handoff_source.return_value=fresh
+        self.client.restore_handoff.return_value={**fresh,'return_id':ticket['return_id'],'status':'restored'}
+        self.assertEqual(self.lifecycle.restore_handoff(ticket)['instance'],'new')
+        self.client.restore_handoff.assert_called_once_with(ticket,'generation-1');self.client.handoff_source.assert_called_once()
+        self.client.load.assert_not_called();self.client.configure.assert_not_called()
+        with self.assertRaises(StackError):self.lifecycle.restore_handoff(ticket)
+        self.spawn.assert_called_once()
+
+    def test_return_never_attaches_to_unrelated_process_with_matching_marker(self):
+        from local_stack.handoff_return import make_ticket
+        source = dict(instance='old',model='fixture',context=8192,configuration_stamp='stamp',route='headroom_litellm',generation='old-gen')
+        ticket = make_ticket(source,'local-fixture-key')
+        (self.state/'control.token').write_text('local-fixture-key')
+        (self.state/'supervisor.json').write_text(json.dumps({'status':'stopped','planned_stop':True,
+            'generation':'old-gen','registry_path':str(self.registry),'direct':False}))
+        self.lifecycle.parent_of = lambda _: None
+        def spawned(*args, **kwargs):
+            record = self.seed_ready()
+            record.update(return_id=ticket['return_id'],released_generation='old-gen')
+            (self.state/'supervisor.json').write_text(json.dumps(record))
+            self.identities[9] = {'created':'launcher','executable':'fixture-launcher'}
+            return Mock(pid=9,poll=Mock(return_value=None))
+        self.spawn.side_effect = spawned
+        with self.assertRaisesRegex(StackError,'no longer matches the launched supervisor'):
+            self.lifecycle.restore_handoff(ticket)
+        self.spawn.assert_called_once()
+        self.client.restore_handoff.assert_not_called()
+        self.client.stop_stack.assert_not_called()
 
     def test_existing_verified_stack_attaches_without_another_spawn(self):
         self.seed_ready()
@@ -167,6 +211,46 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(error.exception.status, 409)
         opener.open.assert_called_once()
         self.spawn.assert_not_called()
+
+    def test_guarded_source_never_falls_back_to_legacy_or_retries_lost_ack(self):
+        record=self.seed_ready();gateway=record['children'][0]
+        self.client.status.return_value.update(active_model='fixture',context=8192,model_ready=True,gateway_process=gateway)
+        source=dict(protocol='watson.handoff_source/v2',configuration_stamp='test-stamp',generation='generation-1',route='headroom_litellm',model='fixture',context=8192,instance='abc',seal='test')
+        self.client.handoff_source.return_value=source
+        self.assertEqual(self.lifecycle.handoff_source(),source)
+        self.client.stop_handoff_source.side_effect=StackError('unknown route',404)
+        with self.assertRaises(StackError):self.lifecycle.stop_handoff_source(source)
+        self.client.stop_handoff_source.side_effect=StackError('acknowledgement lost',503)
+        self.assertEqual(self.lifecycle.stop_handoff_source(source)['status'],'uncertain')
+        self.assertEqual(self.client.stop_handoff_source.call_count,2);self.client.stop_stack.assert_not_called();self.spawn.assert_not_called()
+        self.client.status.return_value['gateway_process']={**gateway,'pid':999}
+        with self.assertRaises(StackError):self.lifecycle.stop_handoff_source(source)
+        self.assertEqual(self.client.stop_handoff_source.call_count,2)
+
+    def test_guarded_release_requires_positive_process_exit_and_planned_predecessor(self):
+        from local_stack.handoff_return import make_ticket
+        record = self.seed_ready()
+        self.client.status.return_value.update(active_model='fixture',context=8192,model_ready=True,gateway_process=record['children'][0])
+        source = dict(protocol='watson.handoff_source/v2',configuration_stamp='test-stamp',generation='generation-1',
+                      route='headroom_litellm',model='fixture',context=8192,instance='abc',seal='test')
+        key = 'fixture-local-control-key'
+        (self.state/'control.token').write_text(key)
+        ticket = make_ticket(source,key)
+        planned = False
+        def finish(_):
+            self.identities.clear()  # Unavailable identity alone is not proof of process exit.
+            self.ports.clear()
+            stopped = {**record,'status':'stopped','planned_stop':planned}
+            (self.state/'supervisor.json').write_text(json.dumps(stopped))
+            return dict(status='stopping',generation=record['generation'],released_instance=source['instance'],return_ticket=ticket)
+        self.client.stop_handoff_source.side_effect = finish
+        for exited, planned, expected in ((False,True,'uncertain'),(True,False,'uncertain'),(True,True,'stopped')):
+            with self.subTest(exited=exited,planned=planned), patch('local_stack.lifecycle.process_exit_verified',return_value=exited):
+                self.seed_ready()
+                result = self.lifecycle.stop_handoff_source(source)
+                self.assertEqual(result['status'],expected)
+                self.assertEqual(result.get('return_ticket'),ticket if expected=='stopped' else None)
+        self.client.stop_stack.assert_not_called()
 
     def test_restart_generation_during_stop_is_never_stopped(self):
         record = self.seed_ready()

@@ -1223,6 +1223,7 @@ def run(
     lifecycle=None,
     console=None,
     refresh_seconds: float = STATUS_POLL_SECONDS,
+    initial_registration: tuple[str,int,int] | None = None,
     snapshot: bool = False,
     direct: bool = False,
 ) -> int:
@@ -1254,6 +1255,19 @@ def run(
         console = Console()
     controller = TerminalController(client, lifecycle, registry_path, direct)
     state = controller.state
+    if initial_registration is not None:
+        model_id, context, cap = initial_registration
+        matching = [m for m in state.models if (m['id'],m.get('max_output_tokens')) == (model_id,cap)
+                    and (m.get('context') == context or (model_id == INKLING_DEFAULT_ALIAS
+                         and context in (150016,175104,200192) and context in m.get('context_presets', ())))]
+        if len(matching) != 1:
+            raise ValueError('Selected model, context or output ceiling differs from the original registry. No action taken.')
+        state.selected_id = model_id
+        if not state.selected or state.selected['id'] != model_id:
+            raise ValueError('Original selector cannot resolve that exact registered model.')
+        if state.selected.get('context') != context:
+            controller.choose_context(context)  # Local selection only; no configure or load.
+        state.notice = 'Opened from Relay Deck. Review the registered settings; Enter starts or attaches. Q returns without stopping.'
     if snapshot or not sys.stdin.isatty() or not console.is_terminal:
         try:
             controller.apply_snapshot(controller.fetch())

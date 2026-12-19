@@ -235,9 +235,9 @@ class ResourceHistory:
         age = (now - self.samples[-1].timestamp).total_seconds()
         return self.samples[-1] if 0 <= age <= self.fresh_seconds else None
 
-    def series(self, metric: str, columns: int, now: datetime | None = None, *, hold=False) -> tuple[float | None, ...]:
+    def series(self, metric: str, columns: int, now: datetime | None = None, *, hold=False, used_gib=False) -> tuple[float | None, ...]:
         """Bucket measurements; optionally hold between adjacent fresh observations only."""
-        if metric not in METRICS or type(columns) is not int or columns < 1:
+        if metric not in (('ram', 'vram') if used_gib else METRICS) or type(columns) is not int or columns < 1:
             raise ValueError("Choose a known metric and positive chart width.")
         now = now or datetime.now(timezone.utc)
         end = now.timestamp()
@@ -248,7 +248,7 @@ class ResourceHistory:
         for sample in self.samples:
             index = _bucket(sample.timestamp.timestamp(), end, self.window_seconds, columns)
             if index is not None:
-                value = sample.percentages[metric]
+                value = sample.used_gib[metric] if used_gib else sample.percentages[metric]
                 if previous is not None:
                     contiguous = (previous.segment == sample.segment
                                   and (sample.timestamp - previous.timestamp).total_seconds() <= self.fresh_seconds)
@@ -335,6 +335,26 @@ def plot_rows(values, height=3):
             draw(column, 1, y, midpoint)
             draw(column + 1, 0, midpoint, next_y)
     return tuple(tuple(chr(0x2800 + cell) if cell else "·" for cell in row) for row in cells)
+
+
+def trace_rows(values, height):
+    """Two time buckets per terminal cell, four vertical dots per row. Unknown buckets stay blank."""
+    if height < 1:
+        raise ValueError('A chart needs at least one row.')
+    pixels = height * 4
+    cells = [[0] * ((len(values)+1)//2) for _ in range(height)]
+    dots = ((1,2,4,64),(8,16,32,128))
+    previous = None
+    for x, value in enumerate(values):
+        if value is None:
+            previous = None
+            continue
+        y = round((100-max(0,min(100,value))) / 100 * (pixels-1))
+        start = y if previous is None else previous
+        for row in range(min(start,y), max(start,y)+1):
+            cells[row//4][x//2] |= dots[x%2][row%4]
+        previous = y
+    return tuple(''.join(chr(0x2800+c) if c else ' ' for c in row) for row in cells)
 
 
 def render_resource_history(history: ResourceHistory, width=110, height=None, *, now: datetime | None = None):

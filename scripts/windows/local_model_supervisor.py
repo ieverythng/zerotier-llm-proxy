@@ -205,9 +205,12 @@ def resume_windows_process(pid):
 
 
 class SupervisorLock:
+    def __init__(self, state_dir=None):
+        self.state_dir = STATE if state_dir is None else Path(state_dir)
+
     def __enter__(self):
-        STATE.mkdir(parents=True, exist_ok=True)
-        self.file = (STATE / 'supervisor.lock').open('a+b')
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.file = (self.state_dir / 'supervisor.lock').open('a+b')
         self.file.seek(0)
         if self.file.read(1) == b'':
             self.file.write(b'0')
@@ -334,11 +337,15 @@ def requested_planned_stop(record, stop_key):
     return stop_intent_matches(record, stop_key, intent) and not port_open(18081)
 
 
-def run(direct=False, registry_path=None):
+def run(direct=False, registry_path=None, *, return_id=None, released_generation=None):
     from local_stack.gateway import private_token
     from local_stack.registry import atomic_json
     from local_stack.runtime import process_identity
     with SupervisorLock():
+        if return_id is not None or released_generation is not None:
+            from local_stack.handoff_return import require_predecessor
+            previous = json.loads((STATE/'supervisor.json').read_text(encoding='utf-8'))
+            require_predecessor(previous,return_id,released_generation,direct,registry_path)
         require_free_ports(direct)
         secure_state_directory()
         env = isolated_environment()
@@ -356,7 +363,9 @@ def run(direct=False, registry_path=None):
                 raise RuntimeError('Missing staged ' + name + ' runtime; run Install-LocalModelRuntime.ps1 first.')
         children, logs = [], []
         job = WindowsJob()
-        record = {'pid': os.getpid(), 'identity': process_identity(os.getpid()), 'direct': direct, 'status': 'starting', 'generation': generation, 'stop_protocol': 1, 'registry_path': str(Path(registry_path or ROOT / 'config' / 'models.json').resolve()), 'children': []}
+        record = {'pid': os.getpid(), 'identity': process_identity(os.getpid()), 'direct': direct, 'status': 'starting', 'generation': generation, 'stop_protocol': 1, 'handoff_return_protocol': 1, 'registry_path': str(Path(registry_path or ROOT / 'config' / 'models.json').resolve()), 'children': []}
+        if return_id is not None:
+            record.update(return_id=return_id,released_generation=released_generation)
         atomic_json(STATE / 'supervisor.json', record)
         shutdown = False
 
@@ -436,6 +445,8 @@ def run(direct=False, registry_path=None):
 def main():
     global STATE
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--return-id',help=argparse.SUPPRESS)
+    parser.add_argument('--released-generation',help=argparse.SUPPRESS)
     parser.add_argument('--serve', action='store_true', help='Run foreground supervision until explicitly stopped.')
     parser.add_argument('--direct', action='store_true', help='Diagnostic gateway-to-model route without proxies.')
     parser.add_argument('--check', action='store_true', help='Exit zero only for this ready supervised stack.')
@@ -448,7 +459,7 @@ def main():
     if not args.serve:
         parser.error('Pass --serve or --check.')
     try:
-        run(args.direct, args.registry)
+        run(args.direct,args.registry,return_id=args.return_id,released_generation=args.released_generation)
         return 0
     except KeyboardInterrupt:
         return 0

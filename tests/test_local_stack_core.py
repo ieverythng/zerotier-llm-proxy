@@ -58,6 +58,21 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(self.runtime.resources_stale)
         self.assertEqual(self.runtime.last_resources, cached)
 
+    def test_status_distinguishes_resident_loading_ready_and_replaced(self):
+        identity = {'created': '123', 'executable': self.raw['engine']}
+        self.runtime.identify.return_value = identity
+        self.runtime.record = {'pid': 12, 'identity': identity, 'model': self.raw['id'], 'context': 8192, 'ready': False}
+        with self.runtime._resource_sample_lock:
+            loading = self.runtime.status()
+            self.assertEqual(loading['active_model'], self.raw['id'])
+            self.assertIs(loading['model_ready'], False)
+            self.runtime.record['ready'] = True
+            self.assertIs(self.runtime.status()['model_ready'], True)
+            self.runtime.identify.return_value = {'created': '124', 'executable': self.raw['engine']}
+            gone = self.runtime.status()
+        self.assertIsNone(gone['active_model'])
+        self.assertIs(gone['model_ready'], False)
+
     def test_client_observation_deadlines_are_separate_from_actions(self):
         from local_stack.client import StackClient
         client = StackClient(state_dir=self.root / 'state')

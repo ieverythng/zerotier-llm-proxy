@@ -343,6 +343,10 @@ def server_arguments(model: dict, context: int, port: int) -> list[str]:
     return args + model["extra_args"]
 
 
+class ReturnPressureError(StackError):
+    """Fail a handoff return immediately on a missing or unsafe sample."""
+
+
 class ModelRuntime:
     def __init__(self, registry_path, state_dir=None, backend_port=18081, *, resources=resource_snapshot, spawn=subprocess.Popen, identify=process_identity, terminate=terminate_owned, clock=time.monotonic, sleep=time.sleep):
         self.registry_path = Path(registry_path).resolve()
@@ -579,8 +583,22 @@ class ModelRuntime:
         finally:
             self.release()
 
-    def _telemetry_gate(self, model, *, startup=False):
-        snapshot = self.resources()
+    def _telemetry_gate(self, model, *, startup=False, return_guard=False):
+        started = time.time() if return_guard else None
+        try:
+            snapshot = self.resources()
+        except Exception as exc:
+            if return_guard:
+                raise ReturnPressureError('Return memory sample unavailable.', 503) from exc
+            raise
+        if return_guard:
+            from .civilian_admission import require_memory
+            ram = snapshot.get('available_ram_gib') if isinstance(snapshot, dict) else None
+            try:
+                require_memory({'at': started, 'ram_mib': ram * 1024 if type(ram) in (float, int) else None,
+                                'vram_mib': snapshot.get('free_vram_mib') if isinstance(snapshot, dict) else None})
+            except RuntimeError as exc:
+                raise ReturnPressureError('Return memory check refused: ' + str(exc), 503) from exc
         self.last_resources = snapshot
         self.resources_sampled_at = datetime.now(timezone.utc).isoformat()
         self.resources_stale = False
@@ -691,7 +709,7 @@ class ModelRuntime:
             if child.poll() is None and self.identify(child.pid) == entry['identity']:
                 child.terminate()  # Original process handle, not a PID-based kill.
 
-    def _start(self, model, context):
+    def _start(self, model, context, *, return_guard=False):
         if self._listener_present():
             raise StackError("Backend port is occupied by an unowned listener. Nothing was stopped.", 409)
         for field in ("engine", "path", "mmproj"):
@@ -700,7 +718,8 @@ class ModelRuntime:
         backend_key = os.environ.get("LLAMA_CPP_API_KEY")
         if not backend_key:
             raise StackError("LLAMA_CPP_API_KEY is required; no model was started.", 503)
-        startup_snapshot = self._telemetry_gate(model, startup=True)
+        guard_options = {'return_guard': True} if return_guard else {}
+        startup_snapshot = self._telemetry_gate(model, startup=True, **guard_options)
         wide_start = wide.guarded(model['id'], context)
         if wide_start:
             if self.wide_fault or not self.supervisor_generation:
@@ -783,8 +802,10 @@ class ModelRuntime:
                 if child.poll() is not None:
                     raise StackError(f"Model exited during startup (code {child.returncode}); inspect its local logs.", 503)
                 try:
-                    self._telemetry_gate(model)
+                    self._telemetry_gate(model, **guard_options)
                     low_resource_samples = 0
+                except ReturnPressureError:
+                    raise
                 except StackError:
                     low_resource_samples += 1
                     if low_resource_samples >= 2:
@@ -799,7 +820,7 @@ class ModelRuntime:
                     self.sleep(0.5)
             else:
                 raise StackError("Model startup timed out; inspect its local logs.", 503)
-            self._telemetry_gate(model)
+            self._telemetry_gate(model, **guard_options)
             if guard is not None:
                 verify()
                 if not placement_complete.wait(3):

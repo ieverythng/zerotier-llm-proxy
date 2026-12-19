@@ -19,7 +19,8 @@ from pathlib import Path
 
 from .registry import StackError, atomic_json
 from .runtime import HTTP, ModelRuntime, process_identity, listener_process
-from . import inkling_stream, inkling_wide_guard
+from . import handoff_return, inkling_stream, inkling_wide_guard
+from .handoff_source import HandoffSource
 from .inkling_wait import InklingWait
 from .inkling_wait_http import client_gone, retry_key
 from .request_flow import ContentPresenceProbe, OwnedBackendMetrics, RequestFlow, unknown_backend
@@ -143,6 +144,7 @@ class GatewayServer(ThreadingHTTPServer):
         self.direct = parsed.port == runtime.backend_port
         self.request_flow = RequestFlow(getattr(runtime, 'supervisor_generation', None), direct=self.direct)
         self.backend_metrics = OwnedBackendMetrics(runtime)
+        self.handoff = HandoffSource()
         super().__init__(address, GatewayHandler)
 
     def flow_status(self):
@@ -169,12 +171,91 @@ class GatewayServer(ThreadingHTTPServer):
             raise StackError("Supervisor/gateway generation or identity cannot be verified; nothing was stopped.", 409)
         return record, gateway, key
 
+    @staticmethod
+    def _handoff_llama(model):
+        # Return probes the llama.cpp runtime contract. A native adapter needs
+        # independent proof and must never be treated as that backend.
+        if (model.get('backend_kind', 'llama.cpp') != 'llama.cpp'
+                or Path(model.get('engine', '')).name.lower() not in {'llama-server', 'llama-server.exe'}):
+            raise StackError('This backend does not support guarded handoff return.',409)
+
+    def _handoff_resident(self):
+        owner, gateway, _ = self._stop_owner()
+        if owner.get('handoff_return_protocol') != 1:
+            raise StackError('The running supervisor does not support guarded return.',501)
+        r = self.runtime
+        with r.state_lock:
+            source = self.handoff.observe(r,owner,gateway,self.direct)
+            profile = r.record['profile']
+            current = r.find_model(source['model'])
+            self._handoff_llama(profile)
+            self._handoff_llama(current)
+            child, pid, identity = r.child, r.record['pid'], r.record['identity']
+            if (child is None or child.pid != pid or child.poll() is not None
+                    or listener_process(r.backend_port) != {'pid':pid,'identity':identity}):
+                raise StackError('The guarded handoff resident does not own its listener.',409)
+            stamp = handoff_return.configuration_stamp(r,profile,source['context'])
+            if stamp != handoff_return.configuration_stamp(r,current,source['context']):
+                raise StackError('The registry no longer describes the loaded model; handoff refused.',409)
+            return {**source,'configuration_stamp':stamp}
+
+    def handoff_source(self):
+        if self.runtime.lock.locked() or self.runtime.admission_state != 'open':
+            raise StackError('Handoff requires an idle source; nothing was stopped.',409)
+        return self.handoff.issue(self._handoff_resident())
+
+    def stop_handoff_source(self, source):
+        if not isinstance(source, dict):
+            raise StackError('A bound handoff source is required.',400)
+        self.handoff.verify(source,self._handoff_resident())
+        ack = self.stop_stack(source.get('generation'),
+                              before_stop=lambda: self.handoff.verify(source,self._handoff_resident()),
+                              defer_invalidation=True)
+        return {**ack,'released_instance':source['instance'],'return_ticket':handoff_return.make_ticket(source,self.control_key)}
+
+    def restore_handoff(self, ticket, generation):
+        handoff_return.verify_ticket(ticket,self.control_key)
+        r = self.runtime
+        r.acquire('handoff-return')
+        try:
+            def require_owner():
+                owner,_,_ = self._stop_owner()
+                if (owner.get('handoff_return_protocol') != 1 or owner.get('return_id') != ticket['return_id']
+                        or owner.get('released_generation') != ticket['generation'] or owner['generation'] != generation
+                        or generation != r.supervisor_generation or generation == ticket['generation']
+                        or ('direct' if self.direct else 'headroom_litellm') != ticket['route'] or owner.get('direct') is not self.direct
+                        or not owner.get('registry_path') or Path(owner['registry_path']).resolve() != r.registry_path):
+                    raise StackError('Not the expected new return supervisor, registry or route.',409)
+            require_owner()
+            if r.record is not None or r._listener_present():
+                raise StackError('Return requires an empty backend; no resident was displaced.',409)
+            model = r.find_model(ticket['model']); context = r._context(model,ticket['context'])
+            self._handoff_llama(model)
+            if handoff_return.configuration_stamp(r,model,context) != ticket['configuration_stamp']:
+                raise StackError('Return configuration or local artifact changed.',409)
+            handoff_return.consume(r.state_dir,ticket['return_id'])
+            r._start(model,context,return_guard=True)
+            pid,identity = r.record['pid'],r.record['identity']
+            try:
+                require_owner(); r._check_health(model,context); r._backend_idle()
+                restored = self._handoff_resident()
+                if any(restored[k]!=ticket[k] for k in ('model','context','configuration_stamp','route')) or restored['instance']==ticket['instance']:
+                    raise StackError('Return readiness or settings could not be verified.',409)
+            except Exception:
+                if (r.record and r.record['pid']==pid and r.record['identity']==identity
+                        and r.child is not None and r.child.pid==pid and r.identify(pid)==identity):
+                    r._stop_current()
+                raise
+            return {**restored,'status':'restored','return_id':ticket['return_id']}
+        finally:
+            r.release()
+
     def abort_inference(self, expected_generation, expected_request_id):
         if not isinstance(expected_request_id,str) or not re.fullmatch(r'req-[0-9]{1,20}',expected_request_id):
             raise StackError('Select the exact active inference request.',400)
         return self.stop_stack(expected_generation, override='abort', request_id=expected_request_id)
 
-    def stop_stack(self, expected_generation, *, before_stop=None, override=None, request_id=None):
+    def stop_stack(self, expected_generation, *, before_stop=None, override=None, request_id=None, defer_invalidation=False):
         if not isinstance(expected_generation, str) or not expected_generation:
             raise StackError("Stop Stack requires an expected supervisor generation.", 400)
         record, gateway, key = self._stop_owner()
@@ -183,7 +264,17 @@ class GatewayServer(ThreadingHTTPServer):
             raise StackError("Supervisor generation changed; nothing was stopped.", 409)
         # A stale Stop Stack aimed at a previous gateway must not cancel
         # this generation's waiters. Invalidate before acquiring runtime locks.
-        self.inkling_wait.invalidate()
+        if not defer_invalidation:
+            self.inkling_wait.invalidate()
+        else:
+            # Only guarded handoff defers it. Its authenticated source/receipt
+            # comparison must succeed under the exclusive slot before any waiter changes.
+            if before_stop is None or override is not None:
+                raise StackError('No guarded handoff comparison supplied.',400)
+            compare = before_stop
+            def before_stop():
+                compare()
+                self.inkling_wait.invalidate()
         def submit():
             # Revalidate after model unload; supervisor ownership may have changed.
             current, current_gateway, current_key = self._stop_owner()
@@ -297,6 +388,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._validate_request(control=True)
                 from .managed_swap_control import current_source
                 self._json(200,current_source(self.server))
+            elif self.path == '/control/handoff-source':
+                self._validate_request(control=True)
+                self._json(200,self.server.handoff_source())
             elif self.path == "/control/status":
                 self._validate_request(control=True)
                 self._json(200, {**self.server.runtime.status(), 'gateway_process': {'pid': os.getpid(), 'identity': process_identity(os.getpid())}, 'request_flow': self.server.flow_status(), 'override': self.server.runtime.override_status()})
@@ -331,8 +425,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             body = self._body()
             io_phase = 'handler'
             runtime = self.server.runtime
-            if self.path in {'/control/load','/control/configure','/control/stop',
-                             '/control/handoff-return','/control/handoff-stop','/control/managed-swap-load'}:
+            if self.path in {'/control/load','/control/configure','/control/stop','/control/managed-swap-load'}:
                 self.server.inkling_wait.invalidate()
             if self.path == "/control/load":
                 self._json(200, runtime.load(body.get("model"), body.get("context")))
@@ -342,6 +435,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._json(200, runtime.register(body.get("model")))
             elif self.path == "/control/stop":
                 self._json(200, runtime.stop())
+            elif self.path == '/control/handoff-return':
+                if set(body) != {'ticket','generation'} or not isinstance(body['generation'],str) or not body['generation']:
+                    raise StackError('An exact return ticket and destination generation are required.',400)
+                self._json(200,self.server.restore_handoff(body['ticket'],body['generation']))
+            elif self.path == '/control/handoff-stop':
+                if set(body) != {'source'}:
+                    raise StackError('An exact reviewed handoff source is required.',400)
+                self._json(200,self.server.stop_handoff_source(body['source']))
             elif self.path == "/control/stop-stack":
                 self._json(200, self.server.stop_stack(body.get("expected_generation")))
             elif self.path == '/control/managed-swap-stop':

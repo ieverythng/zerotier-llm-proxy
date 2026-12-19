@@ -1,0 +1,234 @@
+{
+  "schema_version": "watson.profile_catalog/v1",
+  "profiles": [
+    {
+      "profile_id": "watson",
+      "name": "Watson",
+      "default_preset_id": "inkling-classic-150k",
+      "preset_ids": ["inkling2-unbound-fast", "inkling-classic-150k", "compact-stock-managed"],
+      "preferences": {
+        "priority_order": [
+          "input_context",
+          "decode",
+          "prefill",
+          "vision"
+        ],
+        "criteria": {
+          "input_context": "prefer",
+          "decode": "prefer",
+          "prefill": "prefer",
+          "vision": "ignore"
+        }
+      }
+    },
+    {
+      "profile_id": "testing",
+      "name": "Testing",
+      "default_preset_id": "compact-vision",
+      "preset_ids": [
+        "compact-vision",
+        "qwen4-daily"
+      ],
+      "preferences": {
+        "priority_order": [
+          "input_context",
+          "decode",
+          "prefill",
+          "vision"
+        ],
+        "criteria": {
+          "input_context": "prefer",
+          "decode": "ignore",
+          "prefill": "ignore",
+          "vision": "require"
+        }
+      }
+    },
+    {
+      "profile_id": "inkling-classic",
+      "name": "Inkling Classic",
+      "default_preset_id": "inkling-classic-150k",
+      "preset_ids": ["inkling-classic-150k"],
+      "preferences": {
+        "priority_order": [
+          "input_context",
+          "decode",
+          "prefill",
+          "vision"
+        ],
+        "criteria": {
+          "input_context": "prefer",
+          "decode": "prefer",
+          "prefill": "prefer",
+          "vision": "ignore"
+        }
+      }
+    },
+    {
+      "profile_id": "inkling-v31",
+      "name": "Inkling V3.1",
+      "default_preset_id": "inkling-long",
+      "preset_ids": [
+        "inkling-long"
+      ],
+      "preferences": {
+        "priority_order": [
+          "input_context",
+          "decode",
+          "prefill",
+          "vision"
+        ],
+        "criteria": {
+          "input_context": "prefer",
+          "decode": "prefer",
+          "prefill": "prefer",
+          "vision": "ignore"
+        }
+      }
+    },
+    {
+      "profile_id": "repo-notes",
+      "name": "Repository Â· Notes",
+      "default_preset_id": "qwen4-daily",
+      "preset_ids": [
+        "qwen4-daily"
+      ],
+      "preferences": {
+        "priority_order": [
+          "input_context",
+          "decode",
+          "prefill",
+          "vision"
+        ],
+        "criteria": {
+          "input_context": "prefer",
+          "decode": "prefer",
+          "prefill": "prefer",
+          "vision": "ignore"
+        }
+      },
+      "repository_id": "notes"
+    },
+    {
+      "profile_id": "qwen4",
+      "name": "Qwen4 Daily",
+      "default_preset_id": "qwen4-daily",
+      "preset_ids": ["qwen4-daily"],
+      "preferences": {
+        "priority_order": ["input_context", "decode", "prefill", "vision"],
+        "criteria": {"input_context": "prefer", "decode": "prefer", "prefill": "prefer", "vision": "ignore"}
+      }
+    },
+    {
+      "profile_id": "balanced-stock",
+      "name": "Qwen4 Balanced (stock)",
+      "default_preset_id": "balanced-stock-8k",
+      "preset_ids": ["balanced-stock-8k"],
+      "preferences": {
+        "priority_order": ["input_context", "decode", "prefill", "vision"],
+        "criteria": {"input_context": "prefer", "decode": "prefer", "prefill": "prefer", "vision": "ignore"}
+      }
+    }
+  ],
+  "presets": [
+    {
+      "preset_id": "compact-stock-managed",
+      "title": "Qwen4 Daily",
+      "registered_model_ref": "qwen4-compact-stock",
+      "backend_kind": "compact-loopback",
+      "context_positions": 195584,
+      "output_ceiling": 20000,
+      "vision_mode": "cpu",
+      "decoding": {},
+      "runtime_settings": {}
+    },
+    {
+      "preset_id": "balanced-stock-8k",
+      "title": "Balanced stock / 8K text",
+      "registered_model_ref": "qwen4-balanced-stock",
+      "backend_kind": "balanced-loopback",
+      "context_positions": 8192,
+      "output_ceiling": 256,
+      "vision_mode": "off",
+      "decoding": {"temperature": 0},
+      "runtime_settings": {}
+    },
+    {
+      "preset_id": "qwen4-daily",
+      "title": "Qwen4 Daily",
+      "registered_model_ref": "stock-qwen4-compact",
+      "backend_kind": "strata-native",
+      "context_positions": 100352,
+      "output_ceiling": 10000,
+      "vision_mode": "off",
+      "decoding": {
+        "temperature": 0,
+        "seed": 13,
+        "thinking": false
+      },
+      "runtime_settings": {
+        "kv": "int8",
+        "chunk": 512,
+        "slots": 1,
+        "ple_io": "direct",
+        "mtp": false,
+        "loop": false
+      }
+    },
+    {
+      "preset_id": "compact-vision",
+      "title": "Compact Â· CPU vision",
+      "registered_model_ref": "stock-qwen4-compact",
+      "backend_kind": "strata-native",
+      "context_positions": 100352,
+      "output_ceiling": 20000,
+      "vision_mode": "cpu",
+      "decoding": {
+        "temperature": 0,
+        "seed": 13,
+        "thinking": false
+      },
+      "runtime_settings": {
+        "kv": "int8",
+        "chunk": 512,
+        "slots": 1,
+        "ple_io": "direct",
+        "mtp": false,
+        "loop": false
+      }
+    },
+    {
+      "preset_id": "inkling-long",
+      "title": "Inkling V3.1 · 150K",
+      "registered_model_ref": "inkling2-mini-v31",
+      "backend_kind": "llama.cpp",
+      "context_positions": 150016,
+      "output_ceiling": 10000,
+      "vision_mode": "cpu",
+      "decoding": {},
+      "runtime_settings": {}
+    },
+    {
+      "preset_id": "inkling2-unbound-fast",
+      "title": "Inkling Unbound Fast · PolyStrata",
+      "registered_model_ref": "inkling2-unbound-fast",
+      "backend_kind": "polystrata-loopback",
+      "context_positions": 150016,
+      "output_ceiling": 10000,
+      "vision_mode": "cpu",
+      "decoding": {},
+      "runtime_settings": {}
+    },
+    {
+      "preset_id": "inkling-classic-150k",
+      "title": "Inkling Classic",
+      "registered_model_ref": "inkling2-mini-long",
+      "backend_kind": "llama.cpp",
+      "context_positions": 150016,
+      "output_ceiling": 10000,
+      "vision_mode": "cpu",
+      "decoding": {},
+      "runtime_settings": {}
+    }
+  ]
+}

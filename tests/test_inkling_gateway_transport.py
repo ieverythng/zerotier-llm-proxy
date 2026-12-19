@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from local_stack import gateway, inkling_stream
 from local_stack.registry import StackError
-from test_inkling_stream import FakeResponse, FINISH, DONE
+from tests.test_inkling_stream import FakeResponse, FINISH, DONE
 
 
 class Runtime:

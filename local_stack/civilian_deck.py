@@ -1,0 +1,1229 @@
+"""Civilian Relay Deck. Navigation changes the preview, never the running workload."""
+import argparse
+import json
+import math
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from queue import Empty, Queue
+
+from rich.console import Group
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from .civilian_admission import compact_session, require_memory, require_stopped
+from .civilian_profiles import (BALANCED_MODEL, BALANCED_PROFILE, CATALOG, COMPACT_BACKEND,
+                                COMPACT_INPUT, COMPACT_MODEL, COMPACT_OUTPUT, COMPACT_TOTAL,
+                                POLY_BACKEND, POLY_CONTEXT, POLY_MODEL, POLY_OUTPUT, POLY_PROFILE, POLY_TITLE,
+                                classic_contexts, deck_catalog, digest, managed_compact_catalog, preview, read_catalog)
+from .civilian_monitor import ruled_trace
+from .resource_history import COLORS, ResourceHistory, utc_timestamp
+
+
+from .civilian_route_view import ServedModel, render_route_view, render_served_models, valid_model_id
+from .civilian_graph_signal import project_series
+
+
+def fresh(stamp, now):
+    return stamp is not None and 0 <= (now - stamp).total_seconds() <= 6
+
+
+def count(n):
+    return f'{n:,}' if type(n) is int and n >= 0 else 'unavailable'
+
+
+def heading(title, body):
+    return Panel(body, title=Text(title), title_align='left', border_style='cyan', padding=(0, 1))
+
+
+def time_ruler(cols, seconds=None):
+    ruler = '└'+''.join('┴' if i % max(8, cols//4) == 0 else '─' for i in range(cols))
+    if seconds is None:
+        return ruler
+    left = f'−{seconds:g}s'
+    return left + ruler[len(left):-4] + 'now' if len(ruler) >= len(left)+5 else ruler
+
+
+def _chart_label(deck, metric, now):
+    label = deck.history.label(metric, now)
+    measure = getattr(deck, 'gpu_measure', None)
+    if metric == 'gpu' and measure and label != 'unavailable':
+        label = f'{label} {measure}'
+    return label
+
+
+def _verified_backend_metric(flow, now):
+    metric = flow.get('backend')
+    if (isinstance(metric, dict) and metric.get('epoch') and metric.get('source') == 'authenticated_metrics'
+            and metric.get('stale') is False and fresh(utc_timestamp(metric.get('observed_at')), now)):
+        return metric
+    return {}
+
+
+_COMPACT_FAILURE_PHASES = {'preflight': 'during preflight', 'model': 'during model startup', 'ready': 'while serving'}
+_COMPACT_FAILURE_RECENCY = 600
+
+
+def _recent_compact_failure(root, now):
+    """Historical receipt only. Never accept arbitrary reason text or infer a cause."""
+    from .civilian_balanced_deck import PORT, _local_file
+    from .civilian_compact_deck import generation_id
+
+    path = root / '.runtime/local-compact-owner/state.json'
+    try:
+        stamp = path.lstat()
+        when = stamp.st_mtime
+        if not 0 <= now.timestamp() - when <= _COMPACT_FAILURE_RECENCY:
+            return None
+        row = json.loads(_local_file(path, 8192))
+        after = path.lstat()
+        if (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
+            return None
+        generation_id(row['generation'])
+        if (row['state'] == 'failed' and row['model'] == COMPACT_MODEL and row['port'] == PORT
+                and row.get('route') == 'direct_native' and row.get('total_context') == COMPACT_TOTAL
+                and row.get('max_input_tokens') == COMPACT_INPUT and row.get('max_output_tokens') == COMPACT_OUTPUT
+                and type(row.get('pid')) is int and row['pid'] > 0 and isinstance(row.get('identity'), dict)
+                and row['identity'] and row.get('phase') in _COMPACT_FAILURE_PHASES):
+            return row['phase'], when
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+@dataclass(frozen=True)
+class _ServingView:
+    models: tuple[ServedModel, ...] = ()
+    shared_flow: dict | None = None
+    balanced_flow: dict | None = None
+    gateway: bool = False
+    headline: str = 'Unknown'
+    detail: str = 'No fresh verified owner'
+    warning: str | None = None
+
+
+def last_resort_target(status, action):
+    from .civilian_last_resort_ui import Target
+    from .civilian_compact_deck import override_target
+    if status.get('balanced_ready') is True or status.get('direct_listener_unverified'):
+        return None
+    compact = status.get('compact_owner')
+    if compact is not None:
+        try:
+            require_stopped(status)
+        except RuntimeError:
+            return None  # Two positive owners, or a shared state we cannot independently verify.
+        return override_target(compact, action)
+    if status.get('owned') is not True or status.get('running') is not True or status.get('state') != 'running':
+        return None
+    gw = status.get('gateway_status')
+    if not isinstance(gw, dict) or gw.get('active_model') == POLY_MODEL:
+        return None
+    info = gw.get('override')
+    generation = status.get('generation')
+    if not isinstance(info,dict) or info.get('available') is not True or gw.get('supervisor_generation') != generation:
+        return None
+    if action=='abort' and info.get('abort_unloads_native') is not True:
+        return None
+    target = Target('shared',generation,action,info.get('active_request_id') if action=='abort' else None)
+    return target if target.valid() else None
+
+
+def dispatch_last_resort(lifecycle, target):
+    if target.owner == 'compact':
+        from .civilian_compact_deck import override
+        override(lifecycle,target)
+        return 'Compact native worker and dedicated frontend verified closed. No restart.'
+    if target.action == 'abort':
+        receipt = lifecycle.abort_inference(target.generation,target.request_id)
+        if (receipt.get('status')=='aborted' and receipt.get('generation')==target.generation
+                and receipt.get('request_id')==target.request_id and receipt.get('native_closed') is True
+                and receipt.get('proxy_cancel_confirmed') is False):
+            return 'Native worker verified closed; proxy cancellation not confirmed. Admission sealed; ordinary Stop after handler release.'
+    else:
+        receipt = lifecycle.force_stop(target.generation)
+        if receipt.get('status')=='stopped' and receipt.get('state')=='stopped' and receipt.get('running') is False:
+            return 'Selected Watson generation verified stopped. No restart.'
+    raise RuntimeError('No verified override receipt.')
+
+
+def _poly_advertised(gateway):
+    """Use only the authenticated gateway's catalog, never lifecycle offline rows."""
+    models = gateway.get('models')
+    if not isinstance(models, list):
+        return False
+    rows = [r for r in models if isinstance(r, dict) and r.get('id') == POLY_MODEL]
+    if len(rows) != 1:
+        return False
+    row = rows[0]
+    return (row.get('backend_kind') == POLY_BACKEND and type(row.get('context')) is int
+            and row['context'] == POLY_CONTEXT and type(row.get('max_output_tokens')) is int
+            and row['max_output_tokens'] == POLY_OUTPUT and row.get('input') == ['text', 'image'])
+
+
+def _poly_gateway(status):
+    gateway = status.get('gateway_status')
+    generation = status.get('generation')
+    if (status.get('state') != 'running' or status.get('owned') is not True or status.get('running') is not True
+            or status.get('direct') is not False or status.get('compact_owner') is not None
+            or status.get('balanced_ready') is True or status.get('direct_listener_unverified') is True
+            or not isinstance(gateway, dict) or not isinstance(generation, str) or not generation
+            or gateway.get('supervisor_generation') != generation or gateway.get('admission_state') != 'open'
+            or not _poly_advertised(gateway)):
+        return None
+    return gateway
+
+
+def _poly_source(lifecycle):
+    """Independent, read-only recheck for the exact existing canonical owner."""
+    from .civilian_balanced_deck import PORT
+    from .runtime import listener_process
+
+    if lifecycle.client.base_url != 'http://127.0.0.1:4141' or (
+            lifecycle.registry_path != lifecycle.runtime_root / 'config' / 'models.json') or (
+            lifecycle.state_dir != lifecycle.runtime_root / '.runtime' / 'local-stack'):
+        raise RuntimeError('PolyStrata requires the canonical managed gateway.')
+    status = lifecycle.status()
+    gateway = _poly_gateway(status)
+    if (gateway is None or status.get('registry_path') is None or
+            Path(status['registry_path']).resolve() != lifecycle.registry_path or
+            lifecycle.port_probe(PORT) or listener_process(PORT) is not None):
+        raise RuntimeError('No verified exclusive gateway advertising the pinned PolyStrata route.')
+    source = lifecycle.client.managed_swap_source()
+    if (not isinstance(source, dict) or set(source) != {'generation','model','context','instance','direct'}
+            or source['generation'] != status['generation'] or source['direct'] is not False
+            or 'active_model' not in gateway or source['model'] != gateway['active_model']
+            or 'context' not in gateway or source['context'] != gateway['context']):
+        raise RuntimeError('Gateway source changed; no action sent.')
+    if source['model'] == POLY_MODEL and source['context'] == POLY_CONTEXT and gateway.get('model_ready') is True and (
+            isinstance(source['instance'], str) and source['instance']):
+        return source
+    # Keep this narrow until the canonical API can atomically compare a non-empty source under the load lock.
+    if (source['model'] is not None or source['context'] is not None or source['instance'] is not None
+            or gateway.get('model_ready') is not False or status.get('busy') is not False or gateway.get('busy') is not False):
+        raise RuntimeError('PolyStrata requires a verified empty, idle managed gateway; no swap requested.')
+    return source
+
+
+def _poly_load(lifecycle, reviewed):
+    """Load only an empty reviewed generation; never stop or start a supervisor."""
+    if reviewed['model'] is not None or _poly_source(lifecycle) != reviewed:
+        raise RuntimeError('Reviewed empty owner changed; no load sent.')
+    lifecycle.client.load_fresh(POLY_MODEL, POLY_CONTEXT, reviewed['generation'])
+    actual = _poly_source(lifecycle)
+    if actual['generation'] != reviewed['generation'] or actual['model'] != POLY_MODEL:
+        raise RuntimeError('PolyStrata load not verified; check owner status before manually retrying.')
+    return f'{POLY_TITLE} ready · exact managed owner verified.'
+
+
+class RelayDeck:
+    def __init__(self, catalog, profile='watson', preset=None, repository=None, *, catalog_path=CATALOG, personal=None):
+        self.personal = personal
+        self.catalog_path = Path(catalog_path).resolve()
+        self.catalog = catalog  # Raw catalog stays the source for personal saves.
+        self.view_catalog = managed_compact_catalog(deck_catalog(catalog) if personal is not None else catalog)
+        self.repository = repository
+        self.choices = [p for p in self.view_catalog['profiles'] if p.get('repository_id') in (None, repository)]
+        self.presets = {p['preset_id']: p for p in self.view_catalog['presets']}
+        self.selection = preview(self.view_catalog, profile, preset, repository=repository)
+        self.status = {}
+        self.poll_started = None
+        self.history = ResourceHistory(max_points=256, window_seconds=20, fresh_seconds=2.5)
+        self.gpu_measure = ''
+        self.graph_focus = False
+        self.graph_metric = None
+        self.graph_mode = 'smooth'
+        self.pending = None
+        self.notice = ''
+        self.system_sample = None
+        self.evidence_rows = None
+        self.comparison = None
+
+    @property
+    def profile(self):
+        return next(p for p in self.choices if p['profile_id'] == self.selection['profile_id'])
+
+    def key(self, key, now=None):
+        now = now or datetime.now(timezone.utc)
+        if key == 't':
+            self.pending = None
+            self.graph_mode = 'raw' if self.graph_mode=='smooth' else 'smooth'
+            return
+        if key == 'g':
+            self.pending = None
+            self.graph_focus = not self.graph_focus
+            return
+        if self.graph_focus:
+            if key in ('0','1','2','3','4'):
+                self.graph_metric = (None,'cpu','gpu','ram','vram')[int(key)]
+            if key == 'z':
+                spans = (20, 60, 120)
+                self.history.window_seconds = spans[(spans.index(self.history.window_seconds)+1) % len(spans)]
+            return
+        if key == 'n' and self.pending is not None:
+            self.pending = None
+            self.notice = 'Cancelled. No model was started or sent to the background.'
+            return
+        if key in ('x','f'):
+            self.pending = None
+            action = 'abort' if key == 'x' else 'force-stop'
+            if fresh(self.poll_started,now) and last_resort_target(self.status,action):
+                return 'last-resort-'+action
+            self.notice = 'Last resort unavailable: no verified served owner supports this action.'
+            return
+        if key == 'l':
+            self._select_live(now)
+            return
+        if key == 'c':
+            preset_id = self.selection['preset_id']
+            contexts = classic_contexts(preset_id, self.presets[preset_id])
+            if not contexts:
+                self.notice = 'No alternate context for this preset.'
+                return
+            self.pending = self.comparison = self.evidence_rows = None
+            current = self.selection['requested_configuration']['context_positions']
+            context = contexts[1] if current == contexts[0] else contexts[0]
+            self.selection = preview(self.view_catalog, self.profile['profile_id'], preset_id,
+                                     repository=self.repository, context=context)
+            self.notice = f'Selected {context:,} context · preview only. Enter reviews the managed switch.'
+            return
+        if self.selection['requested_configuration']['backend_kind'] == POLY_BACKEND and key in ('enter','m','a','b','s','w','v','y'):
+            self.pending = None
+            if key != 'enter':
+                self.notice = 'PolyStrata: Enter reviews Load only; swaps and other deck actions are unsupported.'
+                return
+            if self.comparison is not None:
+                return
+            if self.personal is not None or self.catalog_path != CATALOG.resolve() or self.profile['profile_id'] != POLY_PROFILE:
+                self.notice = 'PolyStrata Load is available only through the built-in Watson catalog.'
+                return
+            if not fresh(self.poll_started,now) or _poly_gateway(self.status) is None:
+                self.notice = 'PolyStrata offline or unverified · wait for an authenticated managed gateway to advertise it.'
+                return
+            return 'poly-review-load'
+        if self.selection['requested_configuration']['backend_kind'] == COMPACT_BACKEND and key in ('enter','s','m','a','b','w','v','y'):
+            self.pending = None
+            if key == 'enter':
+                return 'compact-start'
+            if key == 's':
+                return 'compact-stop'
+            self.notice = 'Use Enter to review start or S to review stop; no private-console shortcut.'
+            return
+        if self.selection['requested_configuration']['backend_kind'] == 'balanced-loopback' and key in ('enter','m','a','b','s','w','v','y'):
+            self.pending = None
+            self.notice = 'Balanced uses only the manually started owner. Enter opens one text test; no service starts here.'
+            if key == 'enter':
+                return 'balanced-query'
+            return
+        if key == 's':
+            self.pending = self.comparison = self.evidence_rows = None
+            try:
+                compact_session(self.selection)
+                if self._gateway().get('active_model') == POLY_MODEL:
+                    raise RuntimeError('PolyStrata source swaps are not supported in this Deck.')
+                if not fresh(self.poll_started,now) or not self._gateway() or self.status.get('busy') is not False:
+                    raise RuntimeError('No fresh idle shared source. Use Enter only if the stack is already stopped.')
+                self.notice = 'Opening switch review; no release until you type SWITCH.'
+                return digest('switch-preview',self.selection)
+            except (RuntimeError,ValueError) as exc:
+                self.notice = f'Switch review refused: {exc}'
+                return
+        if key == 'enter' and self.selection['requested_configuration']['backend_kind'] == 'llama.cpp':
+            self.pending = None
+            if self.comparison is not None:
+                return
+            cfg = self.selection['requested_configuration']
+            if cfg['decoding'] or cfg['runtime_settings'] or any(v=='require' for v in self.selection['preferences']['criteria'].values()):
+                self.notice = 'Original stack controls cannot bind custom settings or required fit. No action taken.'
+                return
+            if not fresh(self.poll_started,now):
+                self.notice = 'Wait for a fresh registry poll before reviewing the managed switch.'
+                return
+            return 'open-shared-controls'  # Internal token for a shared destination, not an implicit launch.
+        if key in ('enter', 'm', 'a', 'b', 'w', 'y'):
+            if self.comparison is not None:
+                return  # Historical comparison has no start/confirmation controls.
+            if key == 'y' and self.pending is None:
+                return
+            old, self.pending = self.pending, None
+            try:
+                from .civilian_onboarding import approval, depth_plan
+                from .civilian_measure import measurement_action
+                action = old[2] if key == 'y' else {'m':measurement_action(self.selection),'enter':'confirmation','a':'fit','b':'exact','w':'background-check'}[key]
+                onboarding = action in ('fit','exact')
+                compact_session(self.selection,qualifying=onboarding or action=='measure-trays-v1')
+                if action=='background-check' and self.selection['requested_configuration']['vision_mode']!='off':
+                    raise ValueError('The detached DSH check requires stock Compact text.')
+                stages = depth_plan(self.selection,action) if onboarding else []
+                if not fresh(self.poll_started, now):
+                    raise RuntimeError('No fresh host poll.')
+                require_stopped(self.status)
+                if not self.system_sample:
+                    raise RuntimeError('No host memory observation.')
+                stamp, values = self.system_sample
+                ram = values.get('available_ram_gib')
+                require_memory({'at':stamp.timestamp(),'ram_mib':ram*1024 if type(ram) in (int,float) else None,
+                                'vram_mib':values.get('free_vram_mib')}, startup=True, now=now.timestamp())
+                identity = approval(self.selection,action) if onboarding else digest(action,self.selection)
+                if key == 'y':
+                    if old[0] != identity or not 0 <= (now-old[1]).total_seconds() <= 20:
+                        raise RuntimeError('Confirmation changed or expired.')
+                    self.notice = 'Rechecking host reservation and physical memory.'
+                    return identity
+                self.pending = identity, now, action
+                verb = 'Measure one synthetic text trial for' if action == 'measurement' else 'Start private console for'
+                if action == 'background-check':
+                    verb = 'Start detached 15-minute Compact owner for fixed DSH checks only:'
+                if action == 'measure-trays-v1':
+                    verb = f"Measure two cold CPU-image trials, {self.selection['requested_configuration']['output_ceiling']:,} output ceiling each for"
+                if onboarding:
+                    cap = self.selection['requested_configuration']['output_ceiling']
+                    verb = f"{action}: cold text depths {stages}, {cap:,} output ceiling each for"
+                self.notice = f"{verb} {self.selection['preset_id']}? Y confirm · N cancel"
+            except (RuntimeError, ValueError) as exc:
+                self.notice = f'Refused: {exc}'
+            return
+        self.pending = None
+        self.notice = ''
+        profile = self.profile
+        preset_id = self.selection['preset_id']
+        if key in ('left', 'right'):
+            index = self.choices.index(profile) + (1 if key == 'right' else -1)
+            profile = self.choices[index % len(self.choices)]
+            preset_id = None
+        elif key in ('up', 'down'):
+            members = profile['preset_ids']
+            index = members.index(preset_id) + (1 if key == 'down' else -1)
+            preset_id = members[index % len(members)]
+        else:
+            return
+        self.selection = preview(self.view_catalog, profile['profile_id'], preset_id, repository=self.repository)
+        self.evidence_rows = None
+        self.comparison = None
+
+    def compare(self, store, host_probe, *, depth_trials=False):
+        from .civilian_comparison import compare
+        self.pending = None
+        self.notice = ''
+        self.evidence_rows = None
+        if self.comparison is not None:
+            self.comparison = None
+            return
+        self.comparison = compare(self.catalog,self.profile['profile_id'],host_probe(),store.native_rows,
+                                  preset_id=self.selection['preset_id'],repository=self.repository,depth_trials=depth_trials)
+
+    def check_handoff(self, lifecycle):
+        from .registry import StackError
+        self.pending = self.comparison = self.evidence_rows = None
+        try:
+            source = lifecycle.handoff_source()
+            self.notice = (f"Source verified: {source['model']} at {source['context']:,} positions · {source['route']}. "
+                           'Read-only check; no stop or launch requested.')
+        except StackError as exc:
+            self.notice = ('Guarded handoff unavailable on this gateway; no legacy stop attempted.' if exc.status in (404,501)
+                           else f'Handoff preflight refused ({exc.status}); no stop or launch requested.')
+
+    def show_history(self, store):
+        self.pending = None
+        self.notice = ''
+        self.comparison = None
+        try:
+            self.evidence_rows = store.recent_native(self.selection) if self.evidence_rows is None else None
+        except (KeyError, ValueError, OSError, TypeError):
+            self.evidence_rows = None
+            self.notice = 'Receipt could not be verified; history withheld.'
+
+    def observe_host(self, sample, now):
+        # Display only. Never refresh the control-plane timestamp or admission sample.
+        self.gpu_measure = sample[1].get('gpu_measure','') if sample else ''
+        self.history.observe({}, connected=False, system_sample=sample, now=now)
+
+    def observe(self, status, poll_started, *, system_sample=None, now=None, graph=True):
+        self.poll_started = poll_started
+        self.status = status
+        self.system_sample = system_sample
+        gw = self._gateway()
+        if graph:
+            self.gpu_measure=(system_sample[1].get('gpu_measure','') if system_sample and not gw else '')
+            self.history.observe(gw, connected=bool(gw), system_sample=system_sample, now=now or poll_started)
+
+    def _gateway(self):
+        s = self.status
+        g = s.get('gateway_status')
+        generation = s.get('generation')
+        if (s.get('owned') is True and s.get('running') is True and s.get('state') == 'running'
+                and isinstance(generation, str) and generation and isinstance(g, dict)
+                and g.get('supervisor_generation') == generation):
+            return g
+        return {}
+
+    def _balanced_flow(self, now):
+        flow = self.status.get('balanced_flow')
+        if not isinstance(flow, dict):
+            return None
+        stamp = flow.get('observed_at')
+        if type(stamp) not in (int, float) or not 0 <= now.timestamp() - stamp <= 6:
+            return None
+        age = flow.get('last_done_s')
+        if type(age) in (int, float):
+            return {**flow, 'last_done_s': age + (now - self.poll_started).total_seconds()}
+        return flow
+
+    def _serving(self, now):
+        """Return verified residents, route evidence and a no-resident explanation."""
+        if not fresh(self.poll_started, now):
+            detail = 'Owner poll stale · last model withheld' if self.poll_started else 'Awaiting first owner poll'
+            return _ServingView(detail=detail)
+
+        s = self.status
+        gw = self._gateway()
+        flow = gw.get('request_flow')
+        if not (isinstance(flow, dict) and flow.get('generation') == gw['supervisor_generation']
+                and fresh(utc_timestamp(flow.get('observed_at')), now)):
+            flow = {}
+        owners = []
+        compact = s.get('compact_owner')
+        compact_ready = (isinstance(compact, dict) and bool(compact.get('generation'))
+                         and compact.get('context') == COMPACT_TOTAL
+                         and compact.get('max_input_tokens') == COMPACT_INPUT
+                         and compact.get('max_output_tokens') == COMPACT_OUTPUT)
+        balanced_ready = s.get('balanced_ready') is True
+        direct_conflict = compact_ready and balanced_ready  # Both use :18441; never guess across a handover.
+        balanced_flow = self._balanced_flow(now) if balanced_ready and not direct_conflict else None
+        if compact_ready and not direct_conflict:
+            owners.append(ServedModel(COMPACT_MODEL, COMPACT_BACKEND, COMPACT_TOTAL, 'activity unobserved',
+                                     COMPACT_INPUT, COMPACT_OUTPUT))
+        if balanced_ready and not direct_conflict:
+            active = balanced_flow.get('active') if balanced_flow else None
+            activity = 'busy' if active is True else 'idle' if active is False else 'activity unobserved'
+            owners.append(ServedModel(BALANCED_MODEL, 'balanced-loopback', 8192, activity, max_output=256))
+
+        model, context = gw.get('active_model'), gw.get('context')
+        # Old gateways may publish an identity before the backend is ready. A
+        # metrics sample without model/context can prove a process, not this alias.
+        metric = _verified_backend_metric(flow, now)
+        legacy_ready = ('model_ready' not in gw and metric.get('model') == model
+                        and metric.get('context') == context and bool(metric))
+        if model == POLY_MODEL:
+            if _poly_gateway(s) is not None and gw.get('model_ready') is True and context == POLY_CONTEXT:
+                busy = gw.get('busy')
+                activity = 'busy' if busy is True else 'idle' if busy is False else 'slot unknown'
+                owners.append(ServedModel(POLY_MODEL, POLY_BACKEND, POLY_CONTEXT, activity, max_output=POLY_OUTPUT))
+        elif valid_model_id(model) and (gw.get('model_ready') is True or legacy_ready):
+            busy = gw.get('busy', s.get('busy'))
+            activity = 'busy' if busy is True else 'idle' if busy is False else 'slot unknown'
+            owners.append(ServedModel(model, 'llama.cpp', context, activity))
+
+        headline, detail = 'Unknown', 'No fresh verified owner · do not assume the GPU is free'
+        if direct_conflict:
+            detail = 'Conflicting owner receipts on :18441 · Direct ownership unverified'
+        elif s.get('direct_listener_unverified') is True:
+            detail = 'Listener on :18441 · Direct ownership unverified'
+        elif gw:
+            if model is not None:
+                detail = 'Shared gateway verified · model readiness unverified'
+            else:
+                headline, detail = 'No verified model', 'Shared gateway online · no ready resident reported'
+        elif s.get('owned') is True and s.get('state') in ('starting', 'stopping'):
+            detail = f"Shared stack {s['state']} · model readiness unverified"
+        else:
+            try:
+                require_stopped(s)
+            except RuntimeError:
+                pass
+            else:
+                headline, detail = 'Stopped', 'Shared stack offline · no verified Direct owner'
+        warning = detail if owners and (direct_conflict or s.get('direct_listener_unverified') is True) else None
+        failure = s.get('compact_failure')
+        if not compact_ready and isinstance(failure, tuple) and len(failure) == 2:
+            phase, at = failure
+            if (isinstance(phase, str) and phase in _COMPACT_FAILURE_PHASES and type(at) in (float, int)
+                    and 0 <= now.timestamp() - at <= _COMPACT_FAILURE_RECENCY):
+                warning = f'Last Compact attempt failed {_COMPACT_FAILURE_PHASES[phase]} · cause unverified'
+        return _ServingView(tuple(owners), flow, balanced_flow, bool(gw), headline, detail, warning)
+
+    def _gpu_hint(self, now):
+        sample = self.history.latest(now)
+        if sample is None:
+            return None
+        gpu, vram = sample.percentages['gpu'], sample.used_gib['vram']
+        if gpu is not None and gpu > 0:
+            return f'GPU {round(gpu, 1):g}% busy · host only; model owner unverified'
+        if vram is not None and vram > 0:
+            return f'{vram:.2f} GiB VRAM allocated · host only; model owner unverified'
+        return None
+
+    def _path(self, now, width, *, compact=False, serving=None):
+        observed = serving or self._serving(now)
+        flow = observed.shared_flow or {}
+        selected = self.selection['requested_configuration']['backend_kind']
+        actual = [r.backend for r in observed.models]
+        if observed.gateway and not any(r in actual for r in ('llama.cpp', POLY_BACKEND)):
+            gateway = self._gateway()
+            actual.append('shared-gateway' if gateway.get('active_model') == POLY_MODEL or _poly_advertised(gateway)
+                          else 'llama.cpp')  # Legacy gateways can be online without a ready model.
+        if not actual:
+            actual = ['off' if observed.headline == 'Stopped' else None]
+        preview = selected if selected not in actual else None
+        routes = [render_route_view(preview if i == 0 else None, width=max(12, width-4), actual_backend=backend,
+                                   balanced_ready=backend == 'balanced-loopback', compact_ready=backend == COMPACT_BACKEND,
+                                   balanced_flow=observed.balanced_flow, observed_shared_route=flow.get('route'),
+                                   shared_route_fresh_verified=bool(flow), shared_flow=flow,
+                                   activity_phase=int(now.timestamp()*4), preview_hops=False)
+                  for i, backend in enumerate(actual)]
+        metric = _verified_backend_metric(flow, now)
+        if metric and 'llama.cpp' in actual and not compact:
+            routes.append(Text(f"llama.cpp process · {metric.get('state','unknown')} · "
+                               f"{count(metric.get('generated_tokens_total'))} tokens total", style='dim'))
+        terse = compact and width < 50
+        banner = render_served_models(observed.models, headline=observed.headline, detail=observed.detail,
+                                      gpu_hint=self._gpu_hint(now) if not observed.models else None,
+                                      warning=observed.warning, terse=terse)
+        if compact and width < 62:
+            if not observed.models and not observed.gateway:
+                return Group(banner)  # No actual hops; the selected preset stays visible separately.
+            brief = []
+            for route in routes:
+                for line in route.renderables[:1] if terse else route.renderables:
+                    brief.append(Text(line.plain.replace('\n↳ ', ' → '), style=line.style,
+                                      no_wrap=True, overflow='ellipsis'))
+            return Group(banner, *brief)
+        return Group(banner, heading('01 / REQUEST PATH', Group(*routes)))
+
+    def _select_live(self, now):
+        """Jump to the current model/context's catalog entry; never load or stop it."""
+        self.pending = self.comparison = self.evidence_rows = None
+        live = self._serving(now).models
+        if not live:
+            self.notice = 'No fresh verified model to select.'
+            return
+        if any(model.matches(self.selection['requested_configuration']) for model in live):
+            self.notice = 'Selected model and context already match a verified resident.'
+            return
+        choices = [self.profile, *(profile for profile in self.choices if profile != self.profile)]
+        for profile in choices:
+            ids = [profile['default_preset_id'], *profile['preset_ids']]
+            for preset_id in dict.fromkeys(ids):
+                preset = self.presets[preset_id]
+                for context in classic_contexts(preset_id, preset) or (None,):
+                    cfg = preset if context is None else {**preset, 'context_positions': context}
+                    if any(model.matches(cfg) for model in live):
+                        self.selection = preview(self.view_catalog, profile['profile_id'], preset_id,
+                                                 repository=self.repository, context=context)
+                        self.notice = 'Selected live model and context for preview only. Nothing was changed.'
+                        return
+        self.notice = 'No catalog preset matches the live model and context. Selection unchanged.'
+
+    def _selection_line(self, live, *, compact=False):
+        selection = self.selection
+        cfg = selection['requested_configuration']
+        selected = Text('Selected preset: ', style='dim', no_wrap=compact, overflow='ellipsis')
+        if any(model.matches(cfg) for model in live):
+            selected.append('● LIVE ', style='bold green')
+        selected.append(self.presets[selection['preset_id']]['title'], style='bold cyan')
+        if not compact:
+            selected.append(f" · {cfg['registered_model_ref']} · {cfg['context_positions']:,} ctx · preview only", style='dim')
+        elif classic_contexts(selection['preset_id'], self.presets[selection['preset_id']]):
+            selected.append(f" · {cfg['context_positions']:,} ctx", style='dim')
+        return selected
+
+    def _actions(self, serving, *, compact=False, now=None):
+        backend = self.selection['requested_configuration']['backend_kind']
+        live = serving.models
+        ready = any(model.backend == backend for model in live)
+        suffix = '   G graphs   Q detach'
+        if backend == COMPACT_BACKEND:
+            selected = 'Enter review managed switch' + ('   S review graceful drain' if ready else '')
+        elif backend == POLY_BACKEND:
+            gateway = _poly_gateway(self.status) if now is not None and fresh(self.poll_started,now) else None
+            if ready:
+                selected = 'Verified resident · no swap controls'
+            elif gateway and gateway.get('active_model') is None and gateway.get('busy') is False:
+                selected = 'Enter review Load · existing empty managed gateway only'
+            else:
+                selected = 'Offline, occupied or not verified for Load'
+        elif backend == 'balanced-loopback':
+            selected = 'Enter test (no startup)' if ready else 'Offline · start with -BalancedServe outside Deck'
+        elif backend == 'llama.cpp':
+            pid = self.selection['preset_id']
+            selected = 'Enter review managed switch'
+            if classic_contexts(pid, self.presets[pid]):
+                selected = 'C context   ' + selected
+        else:
+            selected = 'Enter review console'
+            if any(model.backend == 'llama.cpp' and model.activity == 'idle' for model in live):
+                selected += '   S review switch'
+        if now is not None and fresh(self.poll_started,now):
+            for key, action in (('X','abort'),('F','force-stop')):
+                if last_resort_target(self.status,action):
+                    selected = f'{key} review {action}   ' + selected
+        primary = 'L live preset   ' if live else '← → profile   '
+        if compact:
+            return 'G graphs   Q detach   ' + primary + selected
+        secondary = ('   M measure   E history   R rank   D depth trials   H handoff check   A find fit   B try exact'
+                     '   P edit profile   W background   V detached owner' if backend == 'strata-native' else '')
+        return '← → profile   ↑ ↓ preset   ' + ('L live preset   ' if live else '') + selected + suffix + '   T chart mode' + secondary
+
+    def _shelf(self, width, live):
+        profile = self.profile
+        listing = Table.grid(padding=(0,1)); listing.add_column(); listing.add_column(); listing.add_column(justify='right')
+        for pid in profile['preset_ids']:
+            p = self.presets[pid]
+            active = any(model.matches(p) for model in live)
+            tags = Text('● LIVE' if active else '', style='bold green')
+            if pid == profile['default_preset_id']:
+                tags.append(' · default' if active else 'default', style='dim')
+            listing.add_row('›' if pid == self.selection['preset_id'] else '',
+                            Text(p['title'], style='bold green' if active else ''), tags)
+        catalog = heading('03 / ' + profile['name'], listing)
+        selection = self.selection; cfg = selection['requested_configuration']
+        preferences = selection['preferences']; modes = preferences['criteria']
+        detail = heading('04 / PRESET · preview only', Group(Text(self.presets[selection['preset_id']]['title'], style='bold'),
+                Text(f"{('PolyStrata' if cfg['backend_kind'] == POLY_BACKEND else cfg['backend_kind'])} · vision {cfg['vision_mode']}"),
+            Text(f"Parameters: context {cfg['context_positions']:,} tokens · output cap {cfg['output_ceiling']:,}"),
+            Text(' → '.join(f'{key}: {modes[key]}' for key in preferences['priority_order']), style='dim'),
+            *([Text('195,584 total · 175,000 input · 20,000 output. Fixed allocation; no fallback.')] if cfg['backend_kind'] == COMPACT_BACKEND else []),
+            Text('When ready: qwen4-stock-catalog:qwen4-compact-stock is standalone text. For an image, select watson-compact-agent:qwen4-compact-agent only if the vision bundle is mounted; attach one opaque 128×128 RGB PNG.' if cfg['backend_kind'] == COMPACT_BACKEND
+                 else 'Load only into an empty managed gateway · no swap or auto-start' if cfg['backend_kind'] == POLY_BACKEND
+                 else 'Existing service only · no placement telemetry shown' if cfg['backend_kind'] == 'balanced-loopback'
+                 else 'Local fit: unknown · no deployment binding', style='dim' if cfg['backend_kind'] in ('balanced-loopback', COMPACT_BACKEND) else 'yellow')))
+        if width < 78:
+            return Group(catalog, detail)
+        shelf = Table.grid(expand=True); shelf.add_column(ratio=2); shelf.add_column(ratio=3); shelf.add_row(catalog, detail)
+        return shelf
+
+    def render(self, width, now, height=None):
+        if self.graph_focus:
+            return self._focus_monitor(width, now, height or 32)
+        poll_label = self.poll_started.strftime('%H:%M:%S UTC') if self.poll_started else 'awaiting first sample'
+        poll_state = 'fresh' if fresh(self.poll_started, now) else 'stale / unavailable'
+        if self.comparison is not None:
+            report = self.comparison
+            rows = []
+            for row in report['rows']:
+                m = row['metrics']; short = (row['deployment_key'] or 'untested')[-8:]
+                why = '; '.join(row['reasons']) or 'eligible'
+                value = lambda k: 'untested' if m[k] is None else str(m[k])
+                rows.append(Text(f"{row['preset_id']} · {short} · {why}\n  fresh {value('input_context')} · decode {value('decode')} tok/s · prefill {value('prefill')} tok/s · TTFT {value('first_token_s')} s · vision {value('vision')}"))
+            outcome = 'Measured leader: '+report['winner'] if report['winner'] else 'No single measured leader'
+            return Group(Text('WATSON / PRESET COMPARISON',style='bold bright_cyan'),
+                         heading('Historical on this host/GPU · no admission',Group(Text(f"{report['workload_id']} · {report['output_ceiling']:,} output ceiling"),*rows,Text(outcome,style='yellow'))),
+                         Text('R return · ↑ ↓ change reference preset · no model loaded',style='dim'))
+        extra = []
+        if self.evidence_rows is not None:
+            evidence = []
+            for row in self.evidence_rows:
+                src, dep = row['source'], row['deployment']
+                decode = 'unavailable' if src['decode_tps'] is None else f"{src['decode_tps']:.1f} tok/s"
+                ttft = 'unavailable' if src['first_token_s'] is None else f"{src['first_token_s']:.2f}s"
+                evidence.append(Text(f"{src['ended_at'][:19]} UTC · GPU …{dep['gpu_id'][-8:]} · build {dep['engine_build']} · {src['workload_id']} {'pass' if src['correct'] else 'fail'}\n"
+                                     f"{src['fresh_input']:,} fresh / {src['actual_input']:,} input · {src['actual_output']:,} / {src['requested_output']:,} output · "
+                                     f"decode {decode} · TTFT {ttft} · minima {src['min_ram_mib']:.0f}/{src['min_vram_mib']:.0f} MiB RAM/VRAM"))
+            extra.append(heading('MEASURED HISTORY · not current admission', Group(*(evidence or [Text('No native text receipts for this configuration.')]))))
+        title = Text('WATSON  /  RELAY DECK' + (' · PERSONAL' if self.personal else ''), style='bold bright_cyan')
+        serving = self._serving(now)
+        compact = height is not None and (height < 42 or width < 78) and not extra
+        path = self._path(now, width, compact=compact, serving=serving)
+        selection = self._selection_line(serving.models, compact=compact)
+        footer = Text(self.notice or self._actions(serving, compact=compact, now=now), style='yellow' if self.notice else 'dim',
+                      no_wrap=compact, overflow='ellipsis' if compact else 'fold')
+        if compact:
+            return Group(title, path, selection, self._monitor(width, now, min(height, 31)), footer)
+        return Group(title, path, selection, self._monitor(width, now, height),
+                     Text(f'Poll {poll_label} · {poll_state} · LIVE matches model + context, not deployment settings', style='dim'),
+                     self._shelf(width, serving.models), *extra, footer)
+
+    def _monitor(self, width, now, height):
+        if width >= 108 and (height is None or height >= 32):
+            return self._histograms(width, now,height or 32)
+        label_width=min(32,max(12,width//3)); trace_width=max(4,width-15-label_width)
+        table = Table.grid(expand=False, padding=(0,1)); table.add_column(width=5); table.add_column(width=label_width); table.add_column(width=trace_width)
+        latest = self.history.latest(now)
+        for metric in ('cpu','gpu','ram','vram'):
+            label = _chart_label(self, metric, now)
+            if metric in ('ram','vram') and latest and latest.total_gib[metric] is not None:
+                free = latest.total_gib[metric] - latest.used_gib[metric]
+                label = f'{free:.2f} GiB free · ' + label
+            values = project_series(self.history,metric, 2*trace_width, now, mode=self.graph_mode, connect=True)
+            table.add_row(metric.upper(), Text(label,no_wrap=True,overflow="ellipsis"), next(ruled_trace(values,1,COLORS[metric])))
+        return heading('02 / HOST · G expand', Group(table, self._graph_axis(now)))
+
+    def _graph_axis(self, now):
+        return Text(f'−{self.history.window_seconds:g}s → now · {self.history.status_label(now)} · T {self.graph_mode} · G expand/return',
+                    style='dim', no_wrap=True, overflow='ellipsis')
+
+    def _focus_monitor(self, width, now, height):
+        # Four full-width lanes; each cell resolves two time buckets and four levels.
+        metrics = (self.graph_metric,) if self.graph_metric else ('cpu','gpu','ram','vram')
+        rows = max(1,min(80,(height-3)//len(metrics)-2))
+        cols = max(4,width-5)
+        content = [Text('HOST MONITOR   G return   Z zoom   1–4 isolate   0 all   T '+self.graph_mode, style='bold cyan',no_wrap=True,overflow='ellipsis')]
+        for metric in metrics:
+            label = _chart_label(self,metric,now)
+            content.append(Text(f'{metric.upper()}   {label}',style='bold '+COLORS[metric],no_wrap=True))
+            values = project_series(self.history,metric,2*cols,now,mode=self.graph_mode,connect=True)
+            for i, line in enumerate(ruled_trace(values,rows,COLORS[metric])):
+                tick = '100' if i == 0 and rows > 1 else '  0' if i == rows-1 and rows > 1 else ' 50' if i == rows//2 and rows % 2 else '   '
+                content.append(Text(tick+'│',style='dim')+line)
+            content.append(Text('    '+time_ruler(cols,self.history.window_seconds),style='dim',no_wrap=True))
+        content.append(Text('0–100% · grid only = no samples · host only',style='dim',no_wrap=True,overflow='ellipsis'))
+        return Group(*content)
+
+    def _histograms(self, width, now, height):
+        from .resource_history import COLORS
+        columns = max(8, width // 4 - 9)
+        grid = Table.grid(expand=True)
+        cards = []
+        latest = self.history.latest(now)
+        for metric in ('cpu', 'gpu', 'ram', 'vram'):
+            grid.add_column(ratio=1)
+            memory = metric in ('ram', 'vram')
+            values = project_series(self.history,metric, 2*columns, now, mode=self.graph_mode, used_gib=memory, connect=True)
+            if memory:
+                peak = max((v for v in values if v is not None), default=0)
+                capacity = next((s.total_gib[metric] for s in reversed(self.history.samples) if s.total_gib[metric] is not None), None)
+                step = max(4, 4 * math.ceil(max(peak, capacity or 0) / 16))
+                values = [None if v is None else v * 100 / (4 * step) for v in values]
+                unit = f'{step} GiB/div'
+                value = (f'{capacity-latest.used_gib[metric]:.2f} GiB free' if capacity is not None and latest and latest.used_gib[metric] is not None else 'unavailable')
+            else:
+                step, unit, value = 25, '25%/div', _chart_label(self, metric, now)
+            body = Text(value + '\n', style=COLORS[metric], no_wrap=True, overflow='ellipsis')
+            rows = 8 if height >= 40 else 4
+            for i, row in enumerate(ruled_trace(values, rows, COLORS[metric])):
+                tick = f'{(rows-i)*4*step//rows:3} ┤' if i % (rows//4)==0 else '    │'
+                body.append(tick,style='dim'); body.append_text(row); body.append('\n')
+            body.append('  0 '+time_ruler(columns,self.history.window_seconds)+'\n'+unit,style='dim')
+            cards.append(Panel(body, title=metric.upper(), border_style=COLORS[metric], padding=0))
+        grid.add_row(*cards)
+        return heading('02 / HOST · not per request', Group(grid, self._graph_axis(now)))
+
+
+def poll(lifecycle, *, sample_memory=True):
+    from .registry import StackError
+    from .runtime import listener_process, resource_snapshot
+
+    started = datetime.now(timezone.utc)
+    try:
+        status = lifecycle.status()
+    except (OSError, ValueError, StackError):
+        status = {}
+    sample = None
+    if sample_memory and not status.get('gateway_status'):
+        sampled_at = datetime.now(timezone.utc)
+        try:
+            sample = sampled_at, {**resource_snapshot(),'gpu_measure':'NVIDIA GPU busy'}
+        except (OSError, ValueError, StackError):
+            pass
+    from .civilian_balanced_deck import PORT, observation
+    from .civilian_compact_deck import observation as compact_observation
+    ready, flow = observation()
+    compact_owner = compact_observation(lifecycle.runtime_root, include_override=True)
+    direct_listener_unverified = False
+    if not ready and compact_owner is None:
+        try:
+            # Positive OS listener evidence only; no connection or adoption.
+            direct_listener_unverified = listener_process(PORT) is not None
+        except OSError:
+            pass
+    compact_failure = (_recent_compact_failure(lifecycle.runtime_root, datetime.now(timezone.utc))
+                       if compact_owner is None else None)
+    return {**status, 'balanced_ready': ready, 'balanced_flow': flow, 'compact_owner': compact_owner,
+            'direct_listener_unverified': direct_listener_unverified, 'compact_failure': compact_failure}, started, sample
+
+
+def show(deck, lifecycle, console, snapshot=False):
+    from rich.live import Live
+    from .tui import KeyReader
+
+    def update(result, *, graph=True):
+        status, started, sample = result
+        deck.observe(status, started, system_sample=sample, now=datetime.now(timezone.utc), graph=graph)
+
+    if snapshot or not (sys.stdin.isatty() and console.is_terminal):
+        update(poll(lifecycle))
+        console.print(deck.render(console.width, datetime.now(timezone.utc)))
+        return
+
+    from .civilian_evidence import EvidenceStore
+    store = EvidenceStore(lifecycle.runtime_root/'.runtime/civilian-watson/evidence')
+    results = Queue(maxsize=1)
+    worker = None
+    next_poll = 0
+    compact_results=Queue(maxsize=1); compact_worker=None
+    answer_queue=Queue(maxsize=1); waiting_answer=False
+    def send_balanced(text,owner):
+        from .civilian_balanced_deck import query, FAILURES
+        try: answer_queue.put(query(text,expected_owner=owner))
+        except FAILURES: answer_queue.put(None)
+    launch = None
+    launch_observation = Queue(maxsize=1)
+    launch_worker = None
+    next_launch_observation = 0
+    from .civilian_telemetry import HostFeed
+    with HostFeed() as feed, KeyReader() as keys, Live(console=console, screen=True, auto_refresh=False) as live:
+        painted = 0
+        size = None
+        while True:
+            dirty = False
+            for sample in feed.drain():
+                deck.observe_host(sample,datetime.now(timezone.utc))
+                dirty = True
+            key = keys.read()
+            dirty = dirty or key is not None
+            if key in ('q','escape','quit'):
+                return
+            if deck.graph_focus and key not in ('g','z','t','0','1','2','3','4'):
+                key = None
+            if key in ('r','d'):
+                import subprocess
+                from .civilian_measure import host_facts
+                try:
+                    deck.compare(store,host_facts,depth_trials=key=='d')
+                except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                    deck.notice = f'Comparison unavailable: {type(exc).__name__}; no result used.'
+                key = None
+            if key == 'p':
+                deck.pending = deck.comparison = deck.evidence_rows = None
+                if deck.selection['profile_id'] == BALANCED_PROFILE:
+                    deck.notice = 'Balanced is a fixed stock route; personal defaults were not changed.'
+                elif deck.personal is None:
+                    deck.notice = 'Read-only catalog. Open Watson.cmd -RelayDeck -Personal to edit your own defaults.'
+                else:
+                    from .civilian_personal import edit_dialog
+                    live.stop()
+                    try:
+                        with keys.cooked():
+                            saved = edit_dialog(deck,deck.personal)
+                        if saved:
+                            path,catalog,preset = saved
+                            deck = RelayDeck(catalog,deck.profile['profile_id'],preset,deck.repository,catalog_path=path,personal=deck.personal)
+                            deck.notice = f'Saved personal revision {path.stem}. No model started.'
+                        else:
+                            deck.notice = 'No settings saved.'
+                    except (EOFError,KeyboardInterrupt):
+                        deck.notice = 'Edit cancelled.'
+                    except (OSError,ValueError,TypeError) as exc:
+                        deck.notice = f'Edit refused: {exc}'
+                    finally:
+                        deck.poll_started = None
+                        live.start()
+                key = None
+            if key == 'h':
+                deck.check_handoff(lifecycle)
+                key = None
+            if key == 'e':
+                deck.show_history(store)
+                key = None
+            if key in ('enter','m','a','b','w','y') and deck.selection['requested_configuration']['backend_kind']=='strata-native':
+                # Explicit control action: obtain its independent admission sample only when needed.
+                update(poll(lifecycle),graph=False)
+            confirmed = deck.key(key) if key else None
+            if confirmed and compact_worker is not None:
+                deck.notice = 'Owner control already pending; no second action sent.'
+                confirmed = None
+            if confirmed == 'poly-review-load':
+                confirmed = None
+                live.stop()
+                try:
+                    reviewed = _poly_source(lifecycle)
+                    if reviewed['model'] == POLY_MODEL:
+                        deck.notice = f'Already serving: {POLY_TITLE}. Nothing changed.'
+                    else:
+                        with keys.cooked():
+                            approved = input(f'Empty managed gateway → {POLY_TITLE} (150,016). Type LOAD: ') == 'LOAD'
+                        if not approved:
+                            deck.notice = 'Load cancelled. No owner action sent.'
+                        else:
+                            def poly_action(reviewed=reviewed):
+                                try:
+                                    compact_results.put(_poly_load(lifecycle, reviewed))
+                                except Exception:
+                                    compact_results.put('PolyStrata load not verified. Check owner status before any manual retry.')
+                            compact_worker = threading.Thread(target=poly_action, daemon=False)
+                            compact_worker.start()
+                            deck.notice = 'PolyStrata load in progress · no switch, force or automatic retry.'
+                except (EOFError,KeyboardInterrupt):
+                    deck.notice = 'Load cancelled. No owner action sent.'
+                except RuntimeError as exc:
+                    from .registry import StackError
+                    deck.notice = ('PolyStrata Load refused by the managed gateway.' if isinstance(exc,StackError)
+                                   else f'PolyStrata review refused: {exc}')
+                except Exception:
+                    deck.notice = 'PolyStrata gateway verification failed; no load sent.'
+                finally:
+                    live.start()
+                dirty = True
+            if confirmed in ('compact-start','open-shared-controls'):
+                from .civilian_managed_swap import execute, observe
+                from .registry import StackError
+                confirmed = None
+                live.stop()
+                try:
+                    plan = observe(lifecycle, deck.selection['requested_configuration'])
+                    if getattr(getattr(plan,'source',None),'model',None) == POLY_MODEL:
+                        deck.notice = 'PolyStrata source swaps are not supported in this Deck.'
+                    elif plan.already_serving:
+                        deck.notice = f'Already serving: {plan.describe()}. Nothing changed.'
+                    else:
+                        with keys.cooked():
+                            approved = input(f'{plan.describe()}\nProceed with a normal idle switch (never force)? [y/N]: ').strip().lower() == 'y'
+                        if not approved:
+                            deck.notice = 'Switch cancelled. No owner action sent.'
+                        else:
+                            def managed_action(plan=plan):
+                                try:
+                                    compact_results.put(execute(lifecycle, plan))
+                                except StackError as exc:
+                                    compact_results.put(f'Managed switch: {exc}')
+                                except Exception:
+                                    compact_results.put('Managed switch not verified. Check owner status before any manual retry.')
+                            # Detaching the Deck must not abandon a confirmed release mid-swap.
+                            compact_worker = threading.Thread(target=managed_action, daemon=False)
+                            compact_worker.start()
+                            deck.notice = 'Managed switch in progress. Q detaches; no force or automatic retry.'
+                except (EOFError, KeyboardInterrupt):
+                    deck.notice = 'Switch cancelled. No owner action sent.'
+                except StackError as exc:
+                    deck.notice = f'Switch review refused: {exc}'
+                except Exception:
+                    deck.notice = 'Could not verify the switch plan. No owner action sent.'
+                finally:
+                    live.start()
+                dirty = True
+            if confirmed and confirmed.startswith('last-resort-'):
+                from .civilian_last_resort_ui import review
+                action = confirmed.removeprefix('last-resort-')
+                confirmed = None
+                if compact_worker is not None:
+                    deck.notice = 'Owner control already pending; no second action sent.'
+                else:
+                    target = last_resort_target(deck.status,action)
+                    def observe_target(action=action):
+                        status, stamp, _ = poll(lifecycle,sample_memory=False)
+                        return last_resort_target(status,action) if fresh(stamp,datetime.now(timezone.utc)) else None
+                    live.stop()
+                    try:
+                        if target and target.owner == 'compact':
+                            console.print('Compact abort closes the dedicated frontend as well as native inference.')
+                        with keys.cooked():
+                            accepted = review(target,observe_target,read=input,tell=console.print)
+                        if accepted is None:
+                            deck.notice = 'Cancelled or target changed; no override submitted.'
+                        else:
+                            def override_action(target=accepted, observe=observe_target):
+                                try:
+                                    if observe()!=target:
+                                        raise RuntimeError('Override target changed.')
+                                    compact_results.put(dispatch_last_resort(lifecycle,target))
+                                except Exception:
+                                    compact_results.put('Override not verified. Check owner status before any manual retry.')
+                            compact_worker = threading.Thread(target=override_action,daemon=True)
+                            compact_worker.start()
+                            deck.notice = 'Last-resort operation pending; no closure verified yet.'
+                    except Exception:
+                        deck.notice = 'Could not verify target; no override submitted.'
+                    finally:
+                        live.start()
+                dirty = True
+            if confirmed == 'compact-stop':
+                from .civilian_compact_deck import control, observation
+                confirmed = None
+                live.stop()
+                try:
+                    owner = observation(lifecycle.runtime_root)
+                    if owner is None:
+                        deck.notice = 'No verified Compact owner to stop.'
+                    else:
+                        with keys.cooked():
+                            accepted = input('Type STOP to drain the managed Compact service: ') == 'STOP'
+                        if accepted:
+                            def compact_action(generation=owner['generation']):
+                                try:
+                                    control(lifecycle, 'stop', generation=generation)
+                                    compact_results.put('Compact stop requested; admitted call drains normally.')
+                                except Exception:
+                                    compact_results.put('Compact action not verified; check status before retrying.')
+                            compact_worker = threading.Thread(target=compact_action, daemon=True)
+                            compact_worker.start()
+                            deck.notice = 'Compact control pending · Q detaches.'
+                        else:
+                            deck.notice = 'Cancelled; no Compact action sent.'
+                except (EOFError,KeyboardInterrupt):
+                    deck.notice = 'Cancelled; no Compact action sent.'
+                finally:
+                    live.start()
+                dirty = True
+            if compact_worker is not None and not compact_results.empty():
+                deck.notice = compact_results.get_nowait(); compact_worker = None
+                deck.poll_started = None; next_poll = 0; dirty = True
+            if confirmed == 'balanced-query':
+                from .civilian_balanced_deck import _owner, _text, FAILURES
+                confirmed=None
+                if waiting_answer:
+                    deck.notice='Request in progress · no second request sent.'
+                else:
+                    live.stop()
+                    try:
+                        owner=_owner()
+                        with keys.cooked(): text=input('Balanced · one text prompt (Enter cancels): ')
+                        if _text(text):
+                            waiting_answer=True; threading.Thread(target=send_balanced,args=(text,owner),daemon=True).start()
+                            deck.notice='Waiting for answer · route remains live'
+                        else: deck.notice='Cancelled or invalid text; no request sent.'
+                    except (EOFError,KeyboardInterrupt,*FAILURES): deck.notice='Balanced unavailable or input cancelled.'
+                    finally: live.start()
+                dirty=True
+            if waiting_answer and not answer_queue.empty():
+                result=answer_queue.get_nowait();waiting_answer=False;dirty=True
+                if result is None: deck.notice='Answer not verified; no retry.'
+                else:
+                    live.stop()
+                    try:
+                        with keys.cooked():
+                            print(result[0] or '[no visible answer]');input('Enter to return to the Deck: ')
+                    except (EOFError,KeyboardInterrupt): pass
+                    finally: live.start()
+                    deck.notice='Balanced answer received · '+result[1]
+            if confirmed and confirmed.startswith('watson.background-check:'):
+                from .civilian_background import start_background
+                try:
+                    if launch is not None:raise ValueError('Another launch is awaiting proof.')
+                    path = deck.personal.latest() if deck.personal else deck.catalog_path
+                    launch = start_background(deck.selection,path,repository=deck.repository,expected_digest=confirmed)
+                    next_launch_observation=0
+                    deck.notice='Detached launch requested; awaiting authenticated READY. Q detaches.'
+                except (ValueError,OSError) as exc:
+                    deck.notice=f'Background start refused: {exc}'
+                confirmed = None
+            if key=='v':
+                from .civilian_background_dialog import resident_dialog
+                live.stop()
+                try:
+                    with keys.cooked():deck.notice=resident_dialog()
+                except (EOFError,KeyboardInterrupt): deck.notice='Resident action cancelled.'
+                finally:live.start()
+            if confirmed:
+                # Hand terminal input to the private console only after confirmation.
+                import subprocess
+                script = Path(__file__).resolve().parents[1] / 'artifacts/qwen4-civilian/tui.py'
+                args = [sys._base_executable, '-B', str(script), '--profile', deck.selection['profile_id'], '--expected-preview', confirmed]
+                args += ['--personal'] if deck.personal else ['--catalog',str(deck.catalog_path)]
+                switching = confirmed.startswith('watson.switch-preview:')
+                if switching:
+                    args.extend(['--switch-root',str(lifecycle.runtime_root)])
+                for mode in ('fit','exact'):
+                    if confirmed.startswith(f'watson.onboard-{mode}:'):
+                        args.extend(['--onboard',mode])
+                if confirmed.startswith(('watson.measurement:','watson.measure-trays-v1:')):
+                    args.append('--measure')
+                if deck.selection['selection'] == 'explicit':
+                    args.extend(['--preset', deck.selection['preset_id']])
+                if deck.repository is not None:
+                    args.extend(['--repository', deck.repository])
+                live.stop()
+                try:
+                    with keys.cooked():
+                        if switching:
+                            # subprocess.run() kills its child on Ctrl+C; this child owns the return obligation.
+                            child = subprocess.Popen(args)
+                            while True:
+                                try:
+                                    code = child.wait()
+                                    break
+                                except KeyboardInterrupt:
+                                    continue
+                        else:
+                            code = subprocess.run(args,check=False).returncode
+                    if switching:
+                        deck.notice = {0:'Shared resident restored and verified.',3:'Switch cancelled; no release requested.'}.get(code,
+                                      'Switch refused or incomplete; check resident status and private logs before any retry.')
+                    else:
+                        deck.notice = ('Native session closed.' if code == 0 else
+                                       'Native launch refused or ended with an error; check the console. No shared stop requested.')
+                except OSError as exc:
+                    deck.notice = f'Cannot open native console: {type(exc).__name__}.'
+                finally:
+                    deck.poll_started = None
+                    live.start()
+            try:
+                result = results.get_nowait()
+            except Empty:
+                pass
+            else:
+                update(result,graph=False)
+                dirty = True
+                next_poll = time.monotonic() + 1
+                worker = None
+            if worker is None and time.monotonic() >= next_poll:
+                worker = threading.Thread(target=lambda: results.put(poll(lifecycle,sample_memory=False)), daemon=True)
+                worker.start()
+            if launch is not None and launch_worker is None and time.monotonic()>=next_launch_observation:
+                from .civilian_background import observe_launch
+                launch_worker=threading.Thread(target=lambda pending: launch_observation.put(observe_launch(pending)),args=(launch,),daemon=True)
+                launch_worker.start()
+            try:
+                observed=launch_observation.get_nowait()
+            except Empty:
+                pass
+            else:
+                launch_worker=None; next_launch_observation=time.monotonic()+1
+                if observed['state']!='starting':
+                    deck.notice=('Authenticated detached Compact ready. V inspect/check/stop; Q detaches.' if observed['state']=='ready' else observed['message'])
+                    launch=None;dirty=True
+            current_size = console.size
+            bflow=deck.status.get('balanced_flow') or {}
+            sflow=deck._gateway().get('request_flow') or {}
+            moving=(bflow.get('active') is True or ((sflow.get('nodes') or {}).get('gateway') or {}).get('state')=='active') and not deck.graph_focus
+            if size != current_size or (dirty and time.monotonic()-painted >= 0.12) or key or time.monotonic()-painted >= (0.25 if moving else 1):
+                live.update(deck.render(current_size.width,datetime.now(timezone.utc),current_size.height), refresh=True)
+                size, painted = current_size, time.monotonic()
+            time.sleep(.035)
+
+
+def main():
+    from rich.console import Console
+    from .lifecycle import StackLifecycle
+
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--runtime-root', type=Path, required=True)
+    cli.add_argument('--profile', default='watson')
+    source = cli.add_mutually_exclusive_group()
+    source.add_argument('--catalog',type=Path)
+    source.add_argument('--personal',action='store_true')
+    cli.add_argument('--preset')
+    cli.add_argument('--repository')
+    cli.add_argument('--snapshot', action='store_true')
+    cli.add_argument('--compare', action='store_true',help='Print historical comparison JSON; never start a model.')
+    args = cli.parse_args()
+    try:
+        from .civilian_personal import PersonalCatalog
+        personal = PersonalCatalog.for_runtime(args.runtime_root) if args.personal else None
+        path = personal.latest() if personal else (args.catalog or CATALOG)
+        deck = RelayDeck(read_catalog(path), args.profile, args.preset, args.repository, catalog_path=path,personal=personal)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        cli.exit(2, f'Invalid profile: {exc}\n')
+    root = args.runtime_root
+    if args.compare:
+        import json
+        import subprocess
+        from .civilian_evidence import EvidenceStore
+        from .civilian_measure import host_facts
+        try:
+            deck.compare(EvidenceStore(root/'.runtime/civilian-watson/evidence'),host_facts)
+        except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            cli.exit(2, f'Comparison unavailable: {type(exc).__name__}.\n')
+        print(json.dumps(deck.comparison, indent=2, allow_nan=False))
+        return
+    lifecycle = StackLifecycle(runtime_root=root, registry_path=root/'config/models.json', state_dir=root/'.runtime/local-stack')
+    if sys.stdout.encoding and sys.stdout.encoding.lower() not in ('utf-8','utf8') and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding='utf-8')
+    show(deck, lifecycle, Console(), args.snapshot)
+
+
+if __name__ == '__main__':
+    main()

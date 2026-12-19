@@ -55,6 +55,16 @@ class StackClient:
     def status(self):
         return self._request("/control/status", timeout=2)
 
+    def handoff_source(self):
+        return self._request('/control/handoff-source', timeout=2)
+
+    def stop_handoff_source(self, source):
+        # Distinct URL: a legacy gateway never interprets this as a generation-only stop.
+        return self._request('/control/handoff-stop', {'source':source}, timeout=20)
+
+    def restore_handoff(self, ticket, generation):
+        return self._request('/control/handoff-return',{'ticket':ticket,'generation':generation})
+
     def stop_stack(self, expected_generation):
         return self._request("/control/stop-stack", {"expected_generation": expected_generation}, timeout=20)
 
