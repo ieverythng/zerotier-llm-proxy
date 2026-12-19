@@ -10,7 +10,9 @@ import { test } from 'node:test'
 const install = process.env.DSH_INSTALL_DIR
 assert.ok(install, 'run from a DSH shell with its installed Electron runtime')
 const require = createRequire(join(install, 'package.json'))
-assert.equal(require('@deepseek-ai/dsh/package.json').version, '0.2.2-rc.5')
+const version = require('@deepseek-ai/dsh/package.json').version
+assert.ok(['0.2.2-rc.5', '0.3.0-rc.4'].includes(version), `Untested Desktop version: ${version}`)
+const rc4 = version === '0.3.0-rc.4'
 const sdkPath = join(dirname(dirname(install)), '@earendil-works', 'pi-ai', 'dist', 'api', 'openai-completions.js')
 const endpoint = 'http://127.0.0.1:49153/v1'
 const provider = 'watson-fixture'
@@ -41,7 +43,9 @@ const profiles = new Map([[provider, {
   piProvider: {id: provider, name: provider, stream, streamSimple, getModels: () => [model, visionModel],
     auth: {apiKey: {name: provider, resolve: async () => ({auth: {apiKey: key}, source: provider})}}},
   modelErrors: new Map(), streamIdleTimeoutMs: 2000, timeoutMs: 2000,
-  requestImagePixelBudget: 4096, requestImageMaxBytes: 4096,
+  requestImagePixelBudget: 4096,
+  ...(rc4 ? {maxRequestImageBytes:8192, requestImageBudgetCount:1, maxImageBytes:4096, maxRequestImages:1}
+          : {requestImageMaxBytes:4096}),
 }]])
 // One generated RGB pixel, with correct PNG CRCs (no source image or metadata).
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg7bkEAAH9AWS9iSdyAAAAAElFTkSuQmCC', 'base64')
@@ -50,7 +54,8 @@ let imageReads = 0
 const attachments = {async readImageRequest(ref, target) {
   imageReads++
   assert.deepEqual(ref, image)
-  assert.deepEqual([target.width, target.height, target.maxBytes], [1, 1, 4096])
+  assert.deepEqual([target.width, target.height, rc4 ? target.maxImageBytes : target.maxBytes], [1, 1, 4096])
+  if (rc4) assert.equal(target.imageTargetBytes, 4096)
   return {...image, variantId:'synthetic-variant', attachment:image, data:png, depth:'uchar', space:'srgb', hasAlpha:false}
 }}
 const adapter = new PiAiAdapter({profiles: () => profiles, resolveApiKey: async () => key,

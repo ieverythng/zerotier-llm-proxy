@@ -1,4 +1,4 @@
-// rc.5 detached service smoke. No Desktop journal, network or actual adapter is opened.
+// Detached service smoke. No Desktop journal, network or actual adapter is opened.
 // DSH_WATSON_TITLE_BUNDLE_DIR points to the exact local bundle under test.
 import assert from 'node:assert/strict'
 import { createRequire, registerHooks } from 'node:module'
@@ -9,7 +9,8 @@ import { test } from 'node:test'
 assert.ok(process.env.DSH_INSTALL_DIR, 'run using the installed DSH Electron runtime')
 assert.ok(process.env.DSH_WATSON_TITLE_BUNDLE_DIR, 'select the exact title bundle directory')
 const require = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'))
-assert.equal(require('@deepseek-ai/dsh/package.json').version, '0.2.2-rc.5')
+const version = require('@deepseek-ai/dsh/package.json').version
+assert.ok(['0.2.2-rc.5','0.3.0-rc.4'].includes(version), `Untested Desktop version: ${version}`)
 const url = name => pathToFileURL(require.resolve(name)).href
 const mapped = new Map(['@deepseek-ai/dsh-session-title-first-prompt-llm', '@deepseek-ai/dsh-session-title'].map(name => [name, url(name)]))
 const hook = registerHooks({resolve(name, context, next) {
