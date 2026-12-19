@@ -8,3 +8,18 @@ _tmp/
 /headroom_memory.db
 __pycache__/
 *.pyc
+
+# Keep private qualification data out of source-only exports. Do not blanket
+# ignore artifacts/: it also contains reviewed Python helpers and fixtures.
+/config/models.json.bak-*
+/artifacts/**/*.jsonl
+/artifacts/**/*.usage
+/artifacts/**/*.zip
+/artifacts/**/*.stop
+/artifacts/inkling-matched-36/*.json
+/artifacts/inkling-ptc-ledger48/*.json
+/artifacts/inkling-stress-30/*.json
+/artifacts/inkling-v31-*/*.json
+/artifacts/qwen4-civilian/*-run-*/
+/artifacts/qwen4-civilian/run-*/
+/artifacts/qwen4-civilian/managed_compact_ram_evidence.json

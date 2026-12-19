@@ -338,14 +338,23 @@ def main():
     for path in (ENGINE,PACK,PLE,VISION,DATA/'tokenizer/tokenizer.json',DATA/'tokenizer/chat_template.jinja'):
         if not path.is_file():raise RuntimeError('missing verified artifact: '+path.name)
     p=Prompt(); sys.path.insert(0,str(REPO/'tests')); import inkling_stress_fixtures as fixtures
-    scope=REPO/'artifacts/inkling-matched-36'; questions=json.loads((scope/'questions.json').read_text()); key=json.loads((scope/'answer-key.json').read_text());assert len(questions)==len(key)==36
-    sys.path.insert(0,str(scope));from grade import parse,same
     vision=[c for c in fixtures.build_cases() if c['category']=='vision'];assert len(vision)==4
     txt='Reply with exactly ALDER and no other text.';assert len(p.ids(txt))>10 and p.ids(txt)[-4:]!=p.ids(txt,thinking=True)[-4:]
     for case in vision:assert p.ids(case['messages'][0]['content']).count(248056)==1
     initial=sample();print('preflight: stock text + vision tokenization checked;',initial,flush=True)
     if a.preflight:return
     if not a.maintenance:raise RuntimeError('explicit --maintenance required')
+    scope=REPO/'artifacts/inkling-matched-36'
+    if not all((scope/name).is_file() for name in ('questions.json','answer-key.json')):
+        raise RuntimeError('Private matched-36 qualification inputs are not staged. No stop attempted.')
+    sys.path.insert(0,str(scope));from grade import parse,same
+    questions=parse((scope/'questions.json').read_text(encoding='utf8'))
+    key=parse((scope/'answer-key.json').read_text(encoding='utf8'))
+    if (not isinstance(questions, list) or not isinstance(key, dict) or len(questions)!=36 or len(key)!=36
+            or not all(isinstance(q, dict) and isinstance(q.get('id'), str)
+                       and isinstance(q.get('prompt'), str) and q['prompt'].strip() for q in questions)
+            or {q['id'] for q in questions} != set(key)):
+        raise RuntimeError('Expected exactly 36 matched questions and answers. No stop attempted.')
     run=OUT/time.strftime('run-%Y%m%d-%H%M%SZ',time.gmtime());run.mkdir(exist_ok=False); data=run/'observations.jsonl'
     life=StackLifecycle(registry_path=HOST/'config/models.json',state_dir=HOST/'.runtime/local-stack',runtime_root=HOST)
     idle_deadline=time.monotonic()+45
