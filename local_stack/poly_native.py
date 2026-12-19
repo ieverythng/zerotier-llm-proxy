@@ -1,11 +1,50 @@
 """Native pipe transport with owned Job, active resource guards and CPU-only reader."""
 
-import contextlib, os, queue, re, threading, subprocess as sp, time, urllib.parse
+import contextlib, math, os, queue, re, threading, subprocess as sp, time, urllib.parse, uuid
+from dataclasses import dataclass
 from pathlib import Path
 import psutil
 from scripts.windows import local_model_supervisor as b
 from .runtime import process_identity
 from .poly_codec import need
+
+
+@dataclass(frozen=True)
+class NativeUsage:
+    # One verified DONE, not deltas between requests or a tokenizer estimate.
+    prompt: int
+    reused: int
+    generated: int
+    prefill_ms: float
+    decode_ms: float
+
+    def __post_init__(self):
+        need(0 <= self.reused <= self.prompt and self.generated > 0, "usage counters")
+        need(all(math.isfinite(x) and x >= 0 for x in (self.prefill_ms, self.decode_ms)),
+             "invalid native duration")
+
+    def openai(self):
+        return dict(prompt_tokens=self.prompt,
+                    prompt_tokens_details={"cached_tokens": self.reused},
+                    completion_tokens=self.generated,
+                    total_tokens=self.prompt + self.generated)
+
+    def completion_id(self):
+        # pi-ai keeps the provider's opaque response ID on the committed message,
+        # but not non-standard timings fields. Bind this worker's own durations to
+        # that response, without a shared 'latest' lookup or recording any content.
+        # Version 1 times are in microseconds. The random part is never reused.
+        return (f"chatcmpl-wu1-{uuid.uuid4().hex}-{self.prompt}-{self.reused}-"
+                f"{self.generated}-{round(self.prefill_ms * 1000)}-{round(self.decode_ms * 1000)}")
+
+    def timings(self):
+        # Prefill produces the first token. Never divide by the SSE flush interval.
+        fresh = self.prompt - self.reused
+        steps = self.generated - 1
+        return dict(cache_n=self.reused, prompt_n=fresh, prompt_ms=self.prefill_ms,
+                    predicted_n=steps, predicted_ms=self.decode_ms,
+                    predicted_per_second=(steps * 1000 / self.decode_ms
+                                          if steps and self.decode_ms else None))
 
 
 class Worker:
@@ -30,6 +69,8 @@ class Worker:
         self.tmax = 0
         self.prompt_total = 0
         self.output_total = 0
+        self.reused_total = 0
+        self.last_usage = None
 
     def owned(self):
         need(
@@ -300,9 +341,12 @@ class Worker:
             "accounting " + str([fields[:9], len(out), len(ids)]),
         )
         need(not cold or reuse == 0, "cache hit")
+        usage = NativeUsage(prompt, reuse, n, float(ms), float(dm))
         self.prompt_total += fresh
         self.output_total += n
-        return finish, out
+        self.reused_total += reuse
+        self.last_usage = usage
+        return finish, out, usage
 
 
 @contextlib.contextmanager

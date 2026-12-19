@@ -21,6 +21,7 @@ if __name__ == "__main__":
 
 from PIL import Image
 from local_stack.gateway import GatewayHandler, prepare_chat, StackError
+from local_stack.registry import atomic_json
 from local_stack import poly_profile as p
 from local_stack.poly_native import Worker, reader
 from local_stack.poly_codec import Codec, need
@@ -173,7 +174,7 @@ def generate(worker, parsed):
             )
             i = ids.index(200054)
             ids[i : i + 1] = [200054] * rows
-            finish, output = worker.gen(ids, limit, temp, picture=picture)
+            finish, output, usage = worker.gen(ids, limit, temp, picture=picture)
         finally:
             for path in (png, picture):
                 need(
@@ -184,7 +185,8 @@ def generate(worker, parsed):
                 )
                 path.unlink(missing_ok=True)
     else:
-        finish, output = worker.gen(ids, limit, temp)
+        finish, output, usage = worker.gen(ids, limit, temp)
+    need(usage.prompt == len(ids) and usage.generated == len(output), "usage mismatch")
     choice = worker.codec.answer(output, finish, uuid.uuid4().hex[:12])["choices"][0]
     calls = choice["message"].get("tool_calls", [])
     allowed = {t["function"]["name"] for t in req.get("tools") or []}
@@ -194,11 +196,21 @@ def generate(worker, parsed):
         "parallel calls disabled",
     )
     choice["index"] = 0
-    return choice, dict(
-        prompt_tokens=len(ids),
-        completion_tokens=len(output),
-        total_tokens=len(ids) + len(output),
-    )
+    return choice, usage.openai()
+
+
+def last_timings(worker, completion_id, started_ms):
+    """Update a single, local, content-free sample under the worker's request slot."""
+    sample = worker.last_usage
+    timings = sample.timings()
+    receipt = dict(model=p.MODEL, id=completion_id, start=started_ms,
+                   end=time.time_ns() // 1_000_000, usage=sample.openai(), timings=timings)
+    try:
+        atomic_json(p.ROOT / ".runtime/local-stack/unbound-last-usage.json", receipt)
+    except OSError:
+        # A telemetry reader or full disk must never break the inference stream.
+        pass
+    return timings
 
 
 class Handler(GatewayHandler):
@@ -240,6 +252,7 @@ class Handler(GatewayHandler):
             payload = (
                 f"polystrata:requests_processing {int(self.server.slot.locked())}\n"
                 f"polystrata:prompt_tokens_total {w.prompt_total}\n"
+                f"polystrata:cached_tokens_total {w.reused_total}\n"
                 f"polystrata:tokens_predicted_total {w.output_total}\n"
             ).encode()
             self.send_response(200)
@@ -263,14 +276,16 @@ class Handler(GatewayHandler):
             held = self.server.slot.acquire(False)
             if not held:
                 raise StackError("Worker busy.", 409)
+            started_ms = time.time_ns() // 1_000_000
             parsed = parse(self.server.worker, body)
             envelope = dict(
-                id="chatcmpl-" + uuid.uuid4().hex,
                 model=p.MODEL,
                 created=int(time.time()),
             )
             if not body.get("stream"):
                 choice, usage = generate(self.server.worker, parsed)
+                envelope["id"] = self.server.worker.last_usage.completion_id()
+                timings = last_timings(self.server.worker, envelope["id"], started_ms)
                 started = True
                 self._json(
                     200,
@@ -279,6 +294,7 @@ class Handler(GatewayHandler):
                         object="chat.completion",
                         choices=[choice],
                         usage=usage,
+                        timings=timings,
                     ),
                 )
                 return
@@ -297,12 +313,16 @@ class Handler(GatewayHandler):
                 )
                 if usage:
                     row["usage"] = usage
+                    row["timings"] = timings
                 self.wfile.write(
                     b"data: " + json.dumps(row, ensure_ascii=False).encode() + b"\n\n"
                 )
                 self.wfile.flush()
 
-            frame({"role": "assistant", "content": ""})
+            # Start transport immediately, but do not assign an ID until DONE.
+            # Every JSON frame, including the first, has one identical response ID.
+            self.wfile.write(b": prefill\n\n")
+            self.wfile.flush()
             # Context-manager shutdown waits for DONE on disconnect: never let
             # a different request read a stale pipe or displace a busy worker.
             with cf.ThreadPoolExecutor(1) as pool:
@@ -313,6 +333,9 @@ class Handler(GatewayHandler):
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                 choice, usage = future.result()
+            envelope["id"] = self.server.worker.last_usage.completion_id()
+            timings = last_timings(self.server.worker, envelope["id"], started_ms)
+            frame({"role": "assistant", "content": ""})
             msg = choice["message"]
             text = msg.get("content") or ""
             for i in range(0, len(text), 512):

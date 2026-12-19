@@ -1,0 +1,3 @@
+- insert:
+    - id: watson-native-meter
+      name: '@local/watson-native-meter'

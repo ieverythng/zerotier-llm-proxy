@@ -1,0 +1,7 @@
+# Watson native meter
+
+The **Watson native** reading before the standard composer counters is for the last measured Unbound step only. Click to cycle through engine decode, output per second from DSH step start to committed response (including retries), and token counts. Hover for all three. The adjacent DSH rate measures time after the first delivered chunk; buffered replies make it unsuitable as decoder throughput.
+
+The host folds existing events. Each `chatcmpl-wu1` response ID contains a random UUID, total prompt, reused prompt, generated count, prefill and decode microseconds. The worker assigns it once, after validated generation. The projection requires the exact provider, model, pi-ai response and matching usage buckets. It exports numbers only. Decode uses generated tokens after the first, which is produced by prefill. A single token or zero-duration interval has no measurable decode rate. KV is reused / total prompt, not capacity or a billing discount.
+
+Older responses without receipts, failed or truncated turns, interrupted results, mismatches and unsupported providers leave no reading. DSH normally persists the response ID, including those numeric fields, in its replay metadata. The plugin itself makes no gateway calls, accesses no credentials, and does not change the DOM outside its own slot, write session events or adjust clocks. Disabling it removes this reading without changing the shipped pills. Requires DSH 0.3.0-rc.4 and a supporting Unbound worker.

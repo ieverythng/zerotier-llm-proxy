@@ -102,7 +102,8 @@ class ProfileTests(unittest.TestCase):
 
 
 try:
-    from local_stack.poly_serve import Codec, parse, generate, plan
+    from local_stack.poly_serve import Codec, parse, generate, plan, last_timings
+    from local_stack.poly_native import NativeUsage, Worker
 except ModuleNotFoundError as e:
     if e.name not in {"PIL", "jinja2", "psutil", "tokenizers"}:
         raise
@@ -146,10 +147,8 @@ class ProtocolTests(unittest.TestCase):
 
     def test_named_function_requires_explicit_declaration(self):
         data = json.dumps(dict(name="lookup", args={"key": "a"})).encode()
-        self.worker.gen = lambda *args: (
-            "stop",
-            [200001, *b"lookup", 200009, *data, 200010, 200006],
-        )
+        tokens = [200001, *b"lookup", 200009, *data, 200010, 200006]
+        self.worker.gen = lambda *args: ("stop", tokens, NativeUsage(2, 1, len(tokens), 5, 800))
         with self.assertRaisesRegex(ValueError, "unadvertised tool"):
             generate(self.worker, parse(self.worker, self.req))
         declared = [
@@ -163,10 +162,42 @@ class ProtocolTests(unittest.TestCase):
         )
         self.assertEqual(choice["finish_reason"], "tool_calls")
         self.assertEqual(usage["prompt_tokens"], 2)
+        self.assertEqual(usage["prompt_tokens_details"], {"cached_tokens": 1})
+        self.assertEqual(usage["total_tokens"], len(tokens) + 2)
         self.assertEqual(
             json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]),
             {"key": "a"},
         )
+
+    def test_native_done_is_the_only_source_of_usage_and_rate(self):
+        from io import BytesIO
+        w = Worker([], {}, None, None, None)
+        w.child = SimpleNamespace(stdin=BytesIO())
+        w.owned = lambda: None
+        for expected in [0, 3, 5]:
+            lines = iter([f"RESUME {expected}", "T 1", "T 2", "T 3",
+                          f"DONE 3 5 1.5 25 stop 0 0 {expected}"])
+            w.line = lambda _: next(lines)
+            _, _, u = w.gen([1] * 5, 3, 0)
+            self.assertEqual(u.openai()["prompt_tokens_details"]["cached_tokens"], expected)
+            self.assertEqual(u.timings()["predicted_per_second"], 80.0)
+        self.assertEqual((w.prompt_total, w.reused_total, w.output_total), (7, 8, 9))
+        one = NativeUsage(100, 0, 1, 50.1, 0)
+        self.assertIsNone(one.timings()["predicted_per_second"])
+        self.assertRegex(one.completion_id(), r"^chatcmpl-wu1-[a-f0-9]{32}-100-0-1-50100-0$")
+        self.assertNotEqual(one.completion_id(), one.completion_id())
+        for bad in [-1, float("nan"), float("inf")]:
+            with self.assertRaises(ValueError):
+                NativeUsage(8, 1, 100, 11, bad)
+
+    def test_last_sample_is_numeric_and_failure_is_nonfatal(self):
+        self.worker.last_usage = NativeUsage(123, 99, 81, 15, 1000)
+        with patch('local_stack.poly_serve.atomic_json', side_effect=OSError) as save:
+            result = last_timings(self.worker, 'chatcmpl-fixture', 1000)
+        self.assertEqual(result['predicted_per_second'], 80)
+        row = save.call_args.args[1]
+        self.assertEqual(set(row), {'model','id','start','end','usage','timings'})
+        self.assertEqual(row['timings']['prompt_n'], 24)
 
     def test_context_limit_temperature_and_no_network(self):
         for extra in (
