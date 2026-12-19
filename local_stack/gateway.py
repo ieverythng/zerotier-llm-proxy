@@ -1,10 +1,12 @@
 """Loopback-only OpenAI chat gateway with request-lifetime model admission."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import getpass
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 import threading
@@ -16,7 +18,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .registry import StackError, atomic_json
-from .runtime import HTTP, ModelRuntime, process_identity
+from .runtime import HTTP, ModelRuntime, process_identity, listener_process
+from . import inkling_stream, inkling_wide_guard
+from .inkling_wait import InklingWait
+from .inkling_wait_http import client_gone, retry_key
 from .request_flow import ContentPresenceProbe, OwnedBackendMetrics, RequestFlow, unknown_backend
 from .sse_terminal import DRAIN_TIMEOUT_SECONDS, SseTerminalFence, tighten_drain_timeout
 
@@ -130,6 +135,7 @@ class GatewayServer(ThreadingHTTPServer):
         if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise StackError("Upstream must be an uncredentialed HTTP URL on IPv4 loopback.")
         self.runtime = runtime
+        self.inkling_wait = InklingWait(runtime)
         self.inference_key = key
         self.control_key = control_key or private_token(runtime.state_dir / "control.token")
         self.upstream = upstream.rstrip("/")
@@ -163,13 +169,21 @@ class GatewayServer(ThreadingHTTPServer):
             raise StackError("Supervisor/gateway generation or identity cannot be verified; nothing was stopped.", 409)
         return record, gateway, key
 
-    def stop_stack(self, expected_generation):
+    def abort_inference(self, expected_generation, expected_request_id):
+        if not isinstance(expected_request_id,str) or not re.fullmatch(r'req-[0-9]{1,20}',expected_request_id):
+            raise StackError('Select the exact active inference request.',400)
+        return self.stop_stack(expected_generation, override='abort', request_id=expected_request_id)
+
+    def stop_stack(self, expected_generation, *, before_stop=None, override=None, request_id=None):
         if not isinstance(expected_generation, str) or not expected_generation:
             raise StackError("Stop Stack requires an expected supervisor generation.", 400)
         record, gateway, key = self._stop_owner()
         # The loopback listener may have been replaced since the client's preflight.
         if expected_generation != record["generation"]:
             raise StackError("Supervisor generation changed; nothing was stopped.", 409)
+        # A stale Stop Stack aimed at a previous gateway must not cancel
+        # this generation's waiters. Invalidate before acquiring runtime locks.
+        self.inkling_wait.invalidate()
         def submit():
             # Revalidate after model unload; supervisor ownership may have changed.
             current, current_gateway, current_key = self._stop_owner()
@@ -180,6 +194,16 @@ class GatewayServer(ThreadingHTTPServer):
             signature = hmac.new(current_key.encode("ascii"), encoded, "sha256").hexdigest()
             atomic_json(self.runtime.state_dir / "stop-intent.json", {"payload": payload, "mac": signature})
             return {"status": "stopping", "generation": record["generation"]}
+        if override is not None:
+            def verify_owner():
+                current, actual, _ = self._stop_owner()
+                if current != record or actual != gateway or any(
+                    not e.get('identity') or process_identity(e['pid']) != e['identity'] for e in record.get('children', [])):
+                    raise StackError('Recorded supervisor children changed; override refused.',409)
+            return self.runtime.force_override(expected_generation, verify_owner, request_id=request_id,
+                                               submit_stop=submit if override=='force' else None)
+        if before_stop is not None:
+            return self.runtime.shutdown_stack(submit,before_stop=before_stop)
         return self.runtime.shutdown_stack(submit)
 
     def upstream_headers(self):
@@ -269,9 +293,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             elif self.path == "/v1/models":
                 self._validate_request()
                 self._json(200, model_catalog(self.server.runtime))
+            elif self.path == '/control/managed-swap-source':
+                self._validate_request(control=True)
+                from .managed_swap_control import current_source
+                self._json(200,current_source(self.server))
             elif self.path == "/control/status":
                 self._validate_request(control=True)
-                self._json(200, {**self.server.runtime.status(), 'gateway_process': {'pid': os.getpid(), 'identity': process_identity(os.getpid())}, 'request_flow': self.server.flow_status()})
+                self._json(200, {**self.server.runtime.status(), 'gateway_process': {'pid': os.getpid(), 'identity': process_identity(os.getpid())}, 'request_flow': self.server.flow_status(), 'override': self.server.runtime.override_status()})
             else:
                 raise StackError("Unknown route.", 404)
         except Exception as exc:
@@ -280,6 +308,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         headers_sent = False
         admission = False
+        wait_scope = ExitStack()
+        lease = None
+        def release_admission():
+            nonlocal admission
+            if admission:
+                admission = False
+                if lease is None:
+                    self.server.runtime.release()
+                else:
+                    wait_scope.close()
         accepted = False  # Historical admission; the lease may be released before writing the terminal result.
         flow = self.server.request_flow
         tracked = flow.begin('inference' if self.path == '/v1/chat/completions' else 'benchmark') if self.path in {'/v1/chat/completions', '/control/benchmark'} else None
@@ -293,6 +331,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             body = self._body()
             io_phase = 'handler'
             runtime = self.server.runtime
+            if self.path in {'/control/load','/control/configure','/control/stop',
+                             '/control/handoff-return','/control/handoff-stop','/control/managed-swap-load'}:
+                self.server.inkling_wait.invalidate()
             if self.path == "/control/load":
                 self._json(200, runtime.load(body.get("model"), body.get("context")))
             elif self.path == "/control/configure":
@@ -303,6 +344,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._json(200, runtime.stop())
             elif self.path == "/control/stop-stack":
                 self._json(200, self.server.stop_stack(body.get("expected_generation")))
+            elif self.path == '/control/managed-swap-stop':
+                from .managed_swap_control import stop_source
+                self._json(200,stop_source(self.server,body.get('source')))
+            elif self.path == '/control/managed-swap-load':
+                from .managed_swap_control import load_fresh
+                self._json(200,load_fresh(self.server,body))
+            elif self.path == '/control/abort-inference':
+                if set(body)!={'expected_generation','expected_request_id'}:
+                    raise StackError('Exact generation and request ID required.',400)
+                self._json(200,self.server.abort_inference(body['expected_generation'],body['expected_request_id']))
+            elif self.path == '/control/force-stop-stack':
+                if set(body)!={'expected_generation'}:
+                    raise StackError('Exact generation required.',400)
+                self._json(200,self.server.stop_stack(body['expected_generation'],override='force'))
             elif self.path == "/control/benchmark":
                 from .benchmark import BENCHMARK_PROFILES, run_benchmark
                 if set(body) - {"model", "context", "profile"} or not isinstance(body.get("profile", "quick"), str) or body.get("profile", "quick") not in BENCHMARK_PROFILES:
@@ -311,6 +366,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 context = body.get("context")
                 if context is not None:
                     context = runtime._context(model, context)
+                self.server.inkling_wait.invalidate()
                 flow.describe(tracked, model['id'])
                 runtime.acquire("benchmark")
                 admission = accepted = True
@@ -330,13 +386,105 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 model = runtime.find_model(body.get("model"))
                 prepared = prepare_chat(body, model)
                 flow.describe(tracked, model['id'], prepared.get('stream', False))
-                runtime.acquire("inference")
+                classic = model['id']=='inkling2-mini-long' and inkling_stream.eligible(model['id'],prepared.get('stream'))
+                key = retry_key(self.headers)
+                if key is not None and not classic:
+                    raise StackError('Retry-key waiting is only supported for Classic Long streaming.',400)
+                if key is not None:
+                    lease = wait_scope.enter_context(self.server.inkling_wait.admit(
+                        model['id'],stream=True,retry_key=key,cancelled=lambda:client_gone(self.connection)))
+                else:
+                    runtime.acquire('inference')
                 admission = accepted = True
                 flow.accept(tracked)
                 flow.stage(tracked, 'load_or_validate')
-                runtime.ensure_loaded(model["id"])
+                if lease is None:
+                    runtime.ensure_loaded(model['id'])
+                else:
+                    # No ensure_loaded here: its fallback may load or replace a worker.
+                    lease.verify()
+                    guarded = inkling_wide_guard.guarded(model['id'],lease.context)
+                    guard = runtime.wide_guard if guarded else None
+                    if guarded and (runtime.wide_fault or guard is None):
+                        raise StackError('Widened Inkling guard is not verified.',503)
+                    if guard is not None: guard.check()
+                    runtime._check_health(model,lease.context)
+                    runtime._backend_idle()
+                    runtime._telemetry_gate(model)
+                    if guard is not None: guard.check()
+                    lease.verify()
+                runtime.bind_override_request(tracked['id'])
                 request = urllib.request.Request(self.server.upstream + "/chat/completions", data=json.dumps(prepared).encode("utf-8"), headers=self.server.upstream_headers(), method="POST")
                 flow.stage(tracked, 'forward_wait')
+                if classic:
+                    generation, record, child = runtime.supervisor_generation, runtime.record, runtime.child
+                    probe = ContentPresenceProbe(True)
+
+                    def current_owner():
+                        return bool(generation and runtime.supervisor_generation == generation
+                                    and record and runtime.record is record and child is not None and runtime.child is child
+                                    and runtime.admission_state == 'open' and runtime.operation == 'inference'
+                                    and record.get('ready') is True and record.get('model') == model['id']
+                                    and child.pid == record['pid'] and child.poll() is None
+                                    and runtime.identify(child.pid) == record['identity']
+                                    and listener_process(runtime.backend_port) == {'pid': child.pid, 'identity': record['identity']})
+
+                    attempted_upstream = False
+                    def open_inkling():
+                        nonlocal attempted_upstream
+                        if lease is not None: lease.verify()
+                        with runtime.state_lock:
+                            if not current_owner():
+                                raise StackError('Inkling worker ownership is not verified.', 503)
+                        attempted_upstream = True
+                        return self.server.opener.open(request, timeout=UPSTREAM_SOCKET_TIMEOUT_SECONDS)
+
+                    def commit_inkling():
+                        nonlocal headers_sent
+                        self.connection.settimeout(15)
+                        self.close_connection = headers_sent = True
+                        flow.stage(tracked, 'response_headers')
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('Connection', 'close')
+                        self.send_header('X-Content-Type-Options', 'nosniff')
+                        self.send_header('X-Watson-Request-ID', tracked['id'])
+                        self.end_headers()
+                        self.wfile.flush()
+
+                    def write_inkling(frame):
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        flow.forwarded(tracked, len(frame))
+                        if frame not in (inkling_stream.KEEPALIVE, inkling_stream.STREAM_ERROR) and probe.feed(frame):
+                            flow.first_content(tracked)
+
+                    def settle_inkling(protocol_complete):
+                        try:
+                            with runtime.state_lock:
+                                verified = False
+                                try:
+                                    if protocol_complete and current_owner():
+                                        runtime._backend_idle()
+                                        verified = current_owner()
+                                finally:
+                                    if attempted_upstream and not verified and runtime.admission_state == 'open':
+                                        runtime.admission_state = 'aborted'
+                                return verified
+                        finally:
+                            release_admission()
+
+                    result = inkling_stream.relay(open_inkling, commit_inkling, write_inkling, settle_inkling)
+                    if not result.completed:
+                        outcome, error_kind = 'failed', {'upstream_http':'upstream_http', 'upstream_timeout':'upstream_io'}.get(result.error,'operation_error')
+                    elif result.disconnected:
+                        outcome, error_kind = 'cancelled', 'local_disconnect'
+                    if result.http_status is not None and not result.disconnected:
+                        headers_sent = True
+                        self._json(result.http_status, {'error': {'message': 'Watson could not verify the Inkling request.',
+                                                                  'type': 'local_stack_error', 'code': result.error}})
+                    return
                 try:
                     upstream = self.server.opener.open(request, timeout=UPSTREAM_SOCKET_TIMEOUT_SECONDS)
                 except urllib.error.HTTPError as exc:
@@ -353,6 +501,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
                     self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header('X-Watson-Request-ID', tracked['id'])
                     self.end_headers()
                     headers_sent = True
                     self.close_connection = True
@@ -423,9 +572,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # The upstream context is already unwound; a failed fence
                     # never forwards DONE. Future admissions still check actual
                     # backend idleness before loading or dispatching inference.
-                    if admission:
-                        self.server.runtime.release()
-                        admission = False
+                    release_admission()
                     try:
                         self.wfile.write(SSE_TERMINATION_ERROR)
                         self.wfile.flush()
@@ -437,6 +584,5 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if tracked is not None:
                     flow.finish(tracked, outcome, error_kind)
             finally:
-                if admission:
-                    # This executes only after upstream is closed, including client cancellation.
-                    self.server.runtime.release()
+                # This executes only after upstream is closed, including client cancellation.
+                release_admission()

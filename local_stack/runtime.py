@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .registry import StackError, atomic_json, load_registry, normalize_context, resource_limits, validate_model
+from . import inkling_wide_guard as wide
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -181,6 +182,28 @@ def process_identity(pid: int) -> dict | None:
         return None
 
 
+def process_exit_verified(entry: dict) -> bool:
+    """On Windows, distinguish gone/replaced from access denied or unknown."""
+    pid = entry.get('pid')
+    if os.name != 'nt' or type(pid) is not int or pid <= 0 or not entry.get('identity'):
+        return False
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    raw = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+    if not raw:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no such PID.
+    handle = ctypes.c_void_p(raw)
+    try:
+        # A terminated process can retain an open, signaled handle after Windows
+        # stops reporting its executable. Check exit before querying identity.
+        if kernel.WaitForSingleObject(handle,0) == 0:
+            return True
+        identity = _windows_identity(handle)
+        return bool(identity and identity != entry['identity'])
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def process_parent_pid(pid: int) -> int | None:
     """Read process ancestry without exposing command lines or environment secrets."""
     if os.name != 'nt':
@@ -334,6 +357,8 @@ class ModelRuntime:
         self.state_lock = threading.RLock()
         self.record = None
         self.child = None
+        self.wide_guard = None
+        self.wide_fault = False
         self.last_error = None
         self.last_resources = None
         self.resources_sampled_at = None
@@ -341,6 +366,7 @@ class ModelRuntime:
         self._resource_sample_time = None
         self.operation = None
         self.admission_state = "open"
+        self.override_request = None
         self.supervisor_generation = os.environ.get("LOCAL_STACK_GENERATION")
         self._resource_sample_lock = threading.Lock()
         self.overrides = self._read_state("overrides.json", {"models": {}, "registered": []})
@@ -351,6 +377,8 @@ class ModelRuntime:
                 # Only adopt a prior launch when its planned profile still matches the current trusted executable.
                 model = self.find_model(marker.get("model"))
                 if marker["identity"]["executable"] == os.path.normcase(str(Path(model["engine"]).resolve())):
+                    if wide.guarded(marker.get("model"), marker.get("context")):
+                        raise StackError("A widened Inkling worker cannot be adopted without its original live guard.", 503)
                     self.record = marker
 
     def _read_state(self, name, default):
@@ -402,19 +430,79 @@ class ModelRuntime:
         value = normalize_context(context)
         if not model["minimum_context"] <= value <= model["maximum_context"] or value <= model["max_output_tokens"]:
             raise StackError("Context is outside the profile range or leaves no input budget.")
+        if wide.guarded(model['id'], value) and value not in wide.COSTS:
+            raise StackError('Only the qualified widened Original Inkling presets are supported.')
         return value
 
     def acquire(self, operation):
-        if not self.lock.acquire(blocking=False):
-            raise StackError("A model operation or inference is already active; retry after it finishes.", 409)
-        if self.admission_state != "open":
-            self.lock.release()
-            raise StackError("The stack is stopping; new work is not admitted.", 503)
-        self.operation = operation
+        with self.state_lock:
+            if not self.lock.acquire(blocking=False):
+                raise StackError("A model operation or inference is already active; retry after it finishes.", 409)
+            if self.admission_state != "open" and not (self.admission_state=='aborted' and operation=='stop-stack' and self.record is None and self.child is None):
+                self.lock.release()
+                raise StackError("The stack is stopping; new work is not admitted.", 503)
+            self.operation = operation
 
     def release(self):
-        self.operation = None
-        self.lock.release()
+        with self.state_lock:
+            self.override_request = None
+            self.operation = None
+            self.lock.release()
+
+    def bind_override_request(self, request_id):
+        with self.state_lock:
+            if self.operation == 'inference' and self.record and self.child:
+                self.override_request = (request_id, self.record, self.child)
+
+    def override_status(self):
+        with self.state_lock:
+            lease = self.override_request
+            return {'available': bool(self.supervisor_generation and self.admission_state in ('open','aborted')),
+                    'active_request_id': lease[0] if lease and self.admission_state=='open' else None,
+                    'abort_unloads_native': True, 'admission_state': self.admission_state}
+
+    def force_override(self, generation, verify_owner, *, request_id=None, submit_stop=None):
+        """Use the original child handle only; never treat a proxy disconnect as native cancel."""
+        with self.state_lock:
+            if not generation or generation != self.supervisor_generation:
+                raise StackError('Override generation no longer matches.', 409)
+            verify_owner()
+            lease = self.override_request
+            record, child = self.record, self.child
+            if submit_stop is None and (not request_id or not lease or lease[0]!=request_id or self.admission_state!='open'):
+                raise StackError('Selected inference is no longer active.', 409)
+            if self.operation is not None and not (self.operation=='inference' and lease and
+                    ((lease[1] is record and lease[2] is child) or (record is None and self.admission_state=='aborted'))):
+                raise StackError('Override cannot verify the current operation.',409)
+            if self.admission_state not in ('open','aborted'):
+                raise StackError('Previous shutdown is pending; verify ownership before further action.',409)
+            if record is None:
+                if submit_stop is None or child is not None or self._listener_present():
+                    raise StackError('No verified backend or a foreign listener is present.',409)
+            elif (child is None or child.pid!=record['pid'] or child.poll() is not None
+                    or record.get('ready') is not True or self.identify(child.pid)!=record['identity']
+                    or listener_process(self.backend_port)!={'pid':child.pid,'identity':record['identity']}):
+                raise StackError('Original native owner and listener do not match.',409)
+            # Irreversible intent: never reopen admission on incomplete closure.
+            self.admission_state = 'stopping' if submit_stop is not None else 'aborting'
+            if child is not None:
+                try:
+                    child.terminate()
+                    child.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise StackError('Original native closure unverified; admission remains sealed.',503) from exc
+                if child.poll() is None or self._listener_present() or listener_process(self.backend_port) is not None:
+                    raise StackError('Native listener closure unverified; unknown listeners were not touched.',503)
+                if self.wide_guard is not None:
+                    self.wide_guard.stop()
+                    self.wide_guard = None
+                self.record = self.child = None
+                (self.state_dir/'owned-model.json').unlink(missing_ok=True)
+            if submit_stop is not None:
+                return submit_stop()
+            self.admission_state = 'aborted'
+            return {'status':'aborted','generation':generation,'request_id':request_id,
+                    'native_closed':True,'proxy_cancel_confirmed':False,'admission_state':'aborted'}
 
     def _refresh_status_resources(self):
         try:
@@ -434,7 +522,14 @@ class ModelRuntime:
         resources = self.last_resources
         with self.state_lock:
             alive = self.record and self.identify(self.record["pid"]) == self.record["identity"]
-            return {"active_model": self.record["model"] if alive else None, "context": self.record["context"] if alive else None, "busy": self.lock.locked(), "operation": self.operation, "resources": resources, "last_error": self.last_error, "models": self.all_models(), "backend_port": self.backend_port, "admission_state": self.admission_state, "supervisor_generation": self.supervisor_generation, "resources_sampled_at": self.resources_sampled_at, "resources_stale": self.resources_stale or self._resource_sample_time is None or self.clock() - self._resource_sample_time > 5}
+            if alive and wide.guarded(self.record["model"], self.record["context"]):
+                try:
+                    if not self.record["ready"] or self.wide_guard is None:
+                        raise StackError("Widened Inkling is not ready.", 503)
+                    self.wide_guard.check()
+                except StackError:
+                    alive = False
+            return {"active_model": self.record["model"] if alive else None, "model_ready": bool(alive and self.record.get("ready") is True), "context": self.record["context"] if alive else None, "busy": self.lock.locked(), "operation": self.operation, "resources": resources, "last_error": self.last_error, "models": self.all_models(), "backend_port": self.backend_port, "admission_state": self.admission_state, "supervisor_generation": self.supervisor_generation, "resources_sampled_at": self.resources_sampled_at, "resources_stale": self.resources_stale or self._resource_sample_time is None or self.clock() - self._resource_sample_time > 5}
 
     def configure(self, model_id, context):
         self.acquire("configure")
@@ -538,6 +633,9 @@ class ModelRuntime:
                     if not startup_failure:
                         self._backend_idle()
                     self.terminate(record)
+                if self.wide_guard is not None:
+                    self.wide_guard.stop()
+                    self.wide_guard = None
                 self.record = None
                 self.child = None
                 marker = self.state_dir / "owned-model.json"
@@ -549,6 +647,17 @@ class ModelRuntime:
         if self._listener_present():
             raise StackError("Backend port remains occupied; no unknown listener will be stopped.", 409)
 
+    def _wide_trip(self, child, entry, reason):
+        # Never act on a recycled PID, an adopted worker, or a replaced slot.
+        with self.state_lock:
+            if self.child is not child or self.record is not entry:
+                return
+            self.wide_fault = True
+            self.last_error = reason
+            entry['ready'] = False
+            if child.poll() is None and self.identify(child.pid) == entry['identity']:
+                child.terminate()  # Original process handle, not a PID-based kill.
+
     def _start(self, model, context):
         if self._listener_present():
             raise StackError("Backend port is occupied by an unowned listener. Nothing was stopped.", 409)
@@ -558,15 +667,50 @@ class ModelRuntime:
         backend_key = os.environ.get("LLAMA_CPP_API_KEY")
         if not backend_key:
             raise StackError("LLAMA_CPP_API_KEY is required; no model was started.", 503)
-        self._telemetry_gate(model, startup=True)
+        startup_snapshot = self._telemetry_gate(model, startup=True)
+        wide_start = wide.guarded(model['id'], context)
+        if wide_start:
+            if self.wide_fault or not self.supervisor_generation:
+                raise StackError('Widened Inkling requires a supervised clean start; clear the fault explicitly.', 503)
+            launch_model = wide.recipe(model, context)
+            # Reject obvious non-fit before scanning pinned artifacts. The
+            # qualified sampler below still rechecks after that scan.
+            wide.cold_gate({'ram_gib': startup_snapshot.get('available_ram_gib'),
+                            'gpu_free_mib': startup_snapshot.get('free_vram_mib')}, context)
+            verify, sampler_factory, wddm_factory = wide.enroll(self.registry_path.parent.parent, launch_model)
+            sampler = sampler_factory()
+            try:
+                wide.cold_gate(sampler.sample(), context)
+            finally:
+                sampler.close()
+            verify()
+        else:
+            launch_model = model
         log_dir = self.state_dir / "logs"
         log_dir.mkdir(exist_ok=True)
         environment = os.environ.copy()
         environment["LLAMA_API_KEY"] = backend_key
         environment.pop("LOCAL_STACK_STOP_KEY", None)
-        arguments = server_arguments(model, context, self.backend_port)
-        with (log_dir / f"{model['id']}.stdout.log").open("ab") as stdout, (log_dir / f"{model['id']}.stderr.log").open("ab") as stderr:
-            child = self.spawn(arguments, cwd=str(Path(model["engine"]).parent), env=environment, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        arguments = server_arguments(launch_model, context, self.backend_port)
+        stem = model['id']
+        if wide_start:
+            import uuid
+            stem += f'-wide-{context}-'+uuid.uuid4().hex
+            # Match the qualified process environment; opt-ins must not leak.
+            allowed = {'SYSTEMROOT','WINDIR','TEMP','TMP','SYSTEMDRIVE','COMSPEC','NUMBER_OF_PROCESSORS','LLAMA_API_KEY'}
+            environment = {k:v for k,v in environment.items() if k.upper() in allowed}
+        err_path = log_dir / f'{stem}.stderr.log'
+        options = dict(cwd=str(Path(model['engine']).parent), env=environment, stdin=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if wide_start:
+            # Matched benchmark logs placement at level 4, not the default level 3.
+            # Persist just the startup evidence, never runtime trace or chat content.
+            placement_complete = threading.Event()
+            child = self.spawn([*arguments, '--verbosity', '4'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **options)
+            threading.Thread(target=wide.capture_placement, args=(child.stderr,err_path,placement_complete), daemon=True).start()
+        else:
+            with (log_dir / f'{stem}.stdout.log').open('ab') as stdout, err_path.open('ab') as stderr:
+                child = self.spawn(arguments, stdout=stdout, stderr=stderr, **options)
         identity = self.identify(child.pid)
         if not identity:
             # It was just created by this invocation, so this handle is safe to terminate.
@@ -584,7 +728,21 @@ class ModelRuntime:
         deadline = self.clock() + model["startup_timeout_seconds"]
         low_resource_samples = 0
         try:
+            guard = None
+            if wide_start:
+                entry = self.record
+                def exact_owner():
+                    if not (self.child is child and self.record is entry and child.poll() is None
+                            and self.identify(child.pid)==identity):
+                        return False
+                    return not entry['ready'] or listener_process(self.backend_port)=={'pid':child.pid,'identity':identity}
+                guard = wide.WideGuard(sampler_factory, lambda: wddm_factory(child.pid,identity_check=exact_owner),
+                                       exact_owner, lambda reason:self._wide_trip(child,entry,reason),clock=self.clock)
+                self.wide_guard = guard
+                guard.start()
             while self.clock() < deadline:
+                if guard is not None and guard.fault:
+                    raise StackError('Widened Inkling startup guard tripped.',503)
                 if child.poll() is not None:
                     raise StackError(f"Model exited during startup (code {child.returncode}); inspect its local logs.", 503)
                 try:
@@ -595,6 +753,9 @@ class ModelRuntime:
                     if low_resource_samples >= 2:
                         raise StackError("Resource reserve stayed below the safe floor during model loading; the new owned process was stopped.", 503)
                 try:
+                    if guard is not None and listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
+                        self.sleep(.25)
+                        continue
                     self._check_health(model, context)
                     break
                 except (OSError, ValueError, urllib.error.URLError):
@@ -602,8 +763,20 @@ class ModelRuntime:
             else:
                 raise StackError("Model startup timed out; inspect its local logs.", 503)
             self._telemetry_gate(model)
-            self.record["ready"] = True
-            atomic_json(self.state_dir / "owned-model.json", self.record)
+            if guard is not None:
+                verify()
+                if not placement_complete.wait(3):
+                    raise StackError('Widened Inkling startup placement log is incomplete.',503)
+                wide.placement(err_path,context)
+                guard.arm()
+                guard.check()
+            with self.state_lock:
+                if guard is not None:
+                    guard.check()
+                    if listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
+                        raise StackError('Widened Inkling listener changed before readiness.',503)
+                self.record['ready'] = True
+                atomic_json(self.state_dir / "owned-model.json", self.record)
         except Exception:
             self._stop_current(startup_failure=True)
             raise
@@ -612,12 +785,25 @@ class ModelRuntime:
         """Caller must own admission lock through the complete inference response."""
         model = self.find_model(model_id)
         context = self._context(model, context if context is not None else model["context"])
+        if wide.guarded(model_id,context) and self.wide_fault:
+            raise StackError('Widened Inkling guard fault is latched; explicitly unload before retry.',503)
         current = deepcopy(self.record)
         if current and self.identify(current["pid"]) == current["identity"] and current["model"] == model_id and current["context"] == context:
+            guarded = wide.guarded(model_id, context)
+            if guarded:
+                if (self.wide_guard is None or not current.get('ready') or
+                        listener_process(self.backend_port)!={'pid':current['pid'],'identity':current['identity']}):
+                    raise StackError('Widened Inkling owner or guard is unverified.',503)
+                self.wide_guard.check()
             self._check_health(model, context)
             self._backend_idle()
             self._telemetry_gate(model)
+            if guarded:
+                self.wide_guard.check()
             return model
+        if (wide.guarded(model_id,context) and current and wide.guarded(current['model'],current['context'])
+                and (self.wide_guard is None or self.identify(current['pid']) != current['identity'])):
+            raise StackError('Previous widened Inkling owner lost; unload explicitly before retry.',503)
         # Validate files before releasing the old resident model.
         for field in ("engine", "path", "mmproj"):
             if model.get(field) and not Path(model[field]).is_file():
@@ -636,9 +822,11 @@ class ModelRuntime:
         self.last_error = None
         return model
 
-    def load(self, model_id, context=None):
+    def load(self, model_id, context=None, *, before_load=None):
         self.acquire("load")
         try:
+            if before_load is not None:
+                before_load()
             model = self.find_model(model_id)
             if context is not None:
                 context = self._context(model, context)
@@ -651,20 +839,23 @@ class ModelRuntime:
         finally:
             self.release()
 
-    def shutdown_stack(self, submit_intent):
+    def shutdown_stack(self, submit_intent, *, before_stop=None):
         """Seal admission and unload only when idle, then signal the verified supervisor.
 
         After the intent is accepted admission stays sealed even if the HTTP
         response is lost. A client must observe actual shutdown, not retry-kill.
         """
         self.acquire("stop-stack")
+        previous_admission = self.admission_state
         try:
+            if before_stop is not None:
+                before_stop()  # Compare under the same exclusive slot that performs the unload.
             self.admission_state = "stopping"
             self._stop_current()
             result = submit_intent()
             return result
         except Exception:
-            self.admission_state = "open"
+            self.admission_state = previous_admission
             raise
         finally:
             self.release()
@@ -673,6 +864,7 @@ class ModelRuntime:
         self.acquire("stop")
         try:
             self._stop_current()
+            self.wide_fault = False
             return {"active_model": None, "context": None}
         finally:
             self.release()

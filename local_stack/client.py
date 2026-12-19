@@ -58,6 +58,22 @@ class StackClient:
     def stop_stack(self, expected_generation):
         return self._request("/control/stop-stack", {"expected_generation": expected_generation}, timeout=20)
 
+    def managed_swap_source(self):
+        return self._request('/control/managed-swap-source', timeout=3)
+
+    def stop_managed_source(self, source):
+        return self._request('/control/managed-swap-stop', {'source':source}, timeout=20)
+
+    def load_fresh(self, model, context, expected_generation):
+        return self._request('/control/managed-swap-load', {'model':model,'context':context,'expected_generation':expected_generation})
+
+    def abort_inference(self, expected_generation, expected_request_id):
+        return self._request('/control/abort-inference', {'expected_generation':expected_generation,
+                             'expected_request_id':expected_request_id}, timeout=20)
+
+    def force_stop_stack(self, expected_generation):
+        return self._request('/control/force-stop-stack', {'expected_generation':expected_generation}, timeout=20)
+
     def benchmark(self, model, context=None, profile="quick"):
         body = {"model": model, "profile": profile}
         if context is not None:

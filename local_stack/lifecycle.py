@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .client import StackClient
 from .registry import StackError, load_registry, validate_model
-from .runtime import ModelRuntime, process_identity
+from .runtime import ModelRuntime, process_exit_verified, process_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTS = (4141, 18081, 18082, 18083)
@@ -168,22 +168,50 @@ class StackLifecycle:
             self.action_lock.release()
 
     def stop(self):
+        return self._stop()
+
+    def abort_inference(self, expected_generation, expected_request_id):
+        if not expected_generation or not expected_request_id:
+            raise StackError('Select the exact generation and active request.',400)
+        if not self.action_lock.acquire(blocking=False):
+            raise StackError('A lifecycle action is already running.',409)
+        try:
+            observed = self.status()
+            if not observed.get('owned') or observed.get('generation')!=expected_generation:
+                raise StackError('Selected stack generation is no longer owned.',409)
+            result = self.client.abort_inference(expected_generation,expected_request_id)
+            if (result.get('generation')!=expected_generation or result.get('request_id')!=expected_request_id
+                    or result.get('status')!='aborted' or result.get('native_closed') is not True):
+                raise StackError('No verified abort acknowledgement. Do not retry automatically.',503)
+            return result
+        finally:
+            self.action_lock.release()
+
+    def force_stop(self, expected_generation):
+        if not isinstance(expected_generation,str) or not expected_generation:
+            raise StackError('Select the exact generation to force stop.',400)
+        return self._stop(force_generation=expected_generation)
+
+    def _stop(self, *, force_generation=None):
         if not self.action_lock.acquire(blocking=False):
             raise StackError("A lifecycle action is already running.", 409)
         try:
             observed = self.status()
+            if force_generation is not None and observed.get('generation') != force_generation:
+                raise StackError('Selected stack generation is no longer owned.', 409)
             if observed["state"] == "stopped":
                 return {"status": "already_stopped", "state": "stopped", "running": False, "message": "Stack is already stopped."}
             if not observed.get("owned") or observed["state"] not in {"running", "stopping"}:
                 raise StackError("Stack ownership/readiness is uncertain; nothing was stopped.", 409)
-            if observed.get("busy") and observed["state"] != "stopping":
+            if force_generation is None and observed.get("busy") and observed["state"] != "stopping":
                 raise StackError("The stack is busy; Stop Stack refuses active work rather than queueing.", 409)
             record = self._record()
             if not record or record.get("generation") != observed.get("generation") or not self._alive(record):
                 raise StackError("Supervisor generation changed; nothing was stopped.", 409)
             if observed["state"] != "stopping":
                 try:
-                    accepted = self.client.stop_stack(observed["generation"])
+                    accepted = (self.client.force_stop_stack(force_generation) if force_generation is not None
+                                else self.client.stop_stack(observed["generation"]))
                 except StackError as exc:
                     if exc.status in {400, 401, 403, 404, 409, 501}:
                         raise
@@ -198,7 +226,9 @@ class StackLifecycle:
                 newer = self._record()
                 if newer and newer.get("generation") != record["generation"]:
                     return {"status": "uncertain", "state": "unknown", "running": None, "message": "A new supervisor generation appeared during shutdown; it was not stopped."}
-                if not any(self._alive(entry) for entry in entries):
+                exited = (all(process_exit_verified(entry) for entry in entries) if force_generation is not None
+                          else not any(self._alive(entry) for entry in entries))
+                if exited:
                     occupied = self._occupied()
                     if not occupied:
                         return {"status": "stopped", "state": "stopped", "running": False, "message": "All verified supervisor processes and stack listeners are stopped."}

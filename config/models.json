@@ -12,10 +12,17 @@
       "path": "D:/MODELS/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
       "engine": "../llama-b11433-win-cuda134/llama/llama-server.exe",
       "context": 150016,
-      "context_presets": [50176, 100096, 150016],
+      "context_presets": [
+        50176,
+        100096,
+        150016
+      ],
       "context_verified": true,
       "max_output_tokens": 4096,
-      "input": ["text", "image"],
+      "input": [
+        "text",
+        "image"
+      ],
       "kv_cache": "q4_0",
       "batch_size": 512,
       "ubatch_size": 128,
@@ -30,15 +37,20 @@
     },
     {
       "id": "inkling2-mini",
-      "name": "Inkling 2 Mini · Mix-12G",
+      "name": "Inkling 2 Mini \u00b7 Mix-12G",
       "path": "D:/MODELS/Inkling-2-Mini-abliterated-Mix-12G.gguf",
       "engine": ".runtime/local-model-deps/llama-b12633-win-cuda135/llama-server.exe",
       "context": 8192,
-      "context_presets": [4096, 8192],
+      "context_presets": [
+        4096,
+        8192
+      ],
       "context_verified": true,
       "validation": "8,192 allocation and short text canaries passed; longer inputs and tools not yet qualified",
       "max_output_tokens": 2048,
-      "input": ["text"],
+      "input": [
+        "text"
+      ],
       "kv_cache": "f16",
       "batch_size": 128,
       "ubatch_size": 64,
@@ -55,22 +67,22 @@
       "top_p": 1.0,
       "top_k": 0,
       "min_p": 0,
-      "extra_args": ["--no-op-offload"]
+      "extra_args": [
+        "--no-op-offload"
+      ]
     },
     {
       "id": "inkling2-mini-long",
-      "name": "Inkling 2 Mini · 150K vision",
+      "name": "Inkling Classic · vision",
       "path": "D:/MODELS/Inkling-2-Mini-abliterated-Mix-12G.gguf",
       "engine": ".runtime/local-model-deps/llama-b12651-win-cuda135/llama-server.exe",
       "context": 150016,
-      "context_presets": [
-        150016
-      ],
+      "context_presets": [150016, 200192],
       "minimum_context": 150016,
-      "maximum_context": 150016,
+      "maximum_context": 200192,
       "context_verified": true,
       "tested_prompt_tokens": 139742,
-      "validation": "Selected default: 139742-token mixed text/image recall + OCR passed; CPU projector, GPU KV. Explicit 512 MiB experimental VRAM floor.",
+      "validation": "150016 default with CPU vision. 200192 is an explicit guarded choice, not a fallback or fit guarantee. 10K is an output ceiling.",
       "max_output_tokens": 10000,
       "default_output_tokens": 4096,
       "input": [
@@ -105,7 +117,7 @@
     },
     {
       "id": "inkling2-mini-100k",
-      "name": "Inkling 2 Mini · 100K vision fallback",
+      "name": "Inkling 2 Mini \u00b7 100K vision fallback",
       "path": "D:/MODELS/Inkling-2-Mini-abliterated-Mix-12G.gguf",
       "engine": ".runtime/local-model-deps/llama-b12651-win-cuda135/llama-server.exe",
       "context": 100096,
@@ -144,6 +156,52 @@
         "--no-op-offload",
         "--no-context-shift"
       ]
+    },
+    {
+      "id": "inkling2-mini-v31",
+      "name": "Inkling 2 Mini \u00b7 V3.1 Unbound 150K vision",
+      "path": "D:/MODELS/Inkling-2-mini-V3.1.gguf",
+      "engine": ".runtime/local-model-deps/llama-b12651-win-cuda135/llama-server.exe",
+      "context": 150016,
+      "context_presets": [
+        100096,
+        150016
+      ],
+      "minimum_context": 100096,
+      "maximum_context": 150016,
+      "max_output_tokens": 10000,
+      "default_output_tokens": 4096,
+      "input": [
+        "text",
+        "image"
+      ],
+      "mmproj": "D:/MODELS/mmproj-Inkling-2-Mini-Q8_0.gguf",
+      "mmproj_gpu": false,
+      "image_min_tokens": 0,
+      "kv_cache": "q4_0",
+      "batch_size": 128,
+      "ubatch_size": 32,
+      "gpu_layers": "auto",
+      "fit_target_mib": 1450,
+      "estimated_vram_mib": 13800,
+      "load_mode": "dio",
+      "reasoning": "auto",
+      "reasoning_effort": "low",
+      "reasoning_budget": 128,
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": 0,
+      "min_p": 0,
+      "extra_args": [
+        "--no-op-offload",
+        "--no-context-shift"
+      ],
+      "experimental_resources": {
+        "minimum_free_vram_mib": 512,
+        "minimum_available_ram_gib": 1.25
+      },
+      "context_verified": true,
+      "validation": "Verified 150,016 on production Watson: short text and CPU-projector image OCR; wider benchmarks remain separate"
     }
   ]
 }

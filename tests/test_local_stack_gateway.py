@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from local_stack.client import StackClient
 from local_stack.gateway import GatewayHandler, GatewayServer, model_catalog, prepare_chat
+from local_stack.inkling_wait import InklingWait
 from local_stack.request_flow import RequestFlow
 from local_stack.registry import StackError, load_registry
 from local_stack.runtime import ModelRuntime
@@ -40,7 +41,8 @@ class InklingOutputPolicyTests(unittest.TestCase):
         models = {row["id"]: row for row in registry["models"]}
         long = models["inkling2-mini-long"]
         short = models["inkling2-mini"]
-        self.assertEqual((long["minimum_context"], long["context"], long["maximum_context"]), (150016,) * 3)
+        self.assertEqual((long["minimum_context"], long["context"], long["maximum_context"]), (150016, 150016, 200192))
+        self.assertEqual(long['context_presets'], [150016, 200192])
         self.assertEqual(long['experimental_resources'],{'minimum_free_vram_mib':512,'minimum_available_ram_gib':1.25})
         fallback=models['inkling2-mini-100k']
         self.assertEqual((fallback['minimum_context'],fallback['context'],fallback['maximum_context']),(100096,)*3)
@@ -72,9 +74,11 @@ class GatewayTerminalAdmissionTests(unittest.TestCase):
 
     def setUp(self):
         self.lock = lock = threading.Lock()
-        self.runtime = runtime = SimpleNamespace(lock=lock, operation=None, admission_state='open',
+        self.runtime = runtime = SimpleNamespace(lock=lock, state_lock=threading.RLock(), operation=None, admission_state='open',
                                   find_model=lambda alias: {'id':alias, 'input':['text'], 'max_output_tokens':10000},
-                                  ensure_loaded=lambda alias: None, _backend_idle=Mock())
+                                  ensure_loaded=lambda alias: None, _backend_idle=Mock(), record=None, child=None,
+                                  override_request=None)
+        runtime.bind_override_request = lambda request_id: ModelRuntime.bind_override_request(runtime, request_id)
         runtime.acquire = lambda operation: ModelRuntime.acquire(runtime, operation)
         runtime.release = lambda: ModelRuntime.release(runtime)
         self.dispatches, self.closed, self.timeouts = [], [], []
@@ -123,6 +127,7 @@ class GatewayTerminalAdmissionTests(unittest.TestCase):
         h = object.__new__(GatewayHandler)
         h.path = '/v1/chat/completions'
         h.server = self.server
+        h.headers = Message()  # A real handler always has parsed headers; no retry key opts in here.
         h._validate_request = lambda **kwargs: None
         h._body = lambda: {'model':'test', 'messages':[], 'stream':True}
         h.send_response = lambda status: setattr(h,'code',status)
@@ -189,13 +194,15 @@ class GatewayStopGenerationTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.state = Path(self.temporary.name)
-        self.runtime = SimpleNamespace(state_dir=self.state, lock=threading.Lock(),
-                                       operation=None, admission_state='open', _stop_current=Mock())
+        self.runtime = SimpleNamespace(state_dir=self.state, lock=threading.Lock(), state_lock=threading.RLock(),
+                                       operation=None, admission_state='open', _stop_current=Mock(),
+                                       record=None, child=None, override_request=None)
         self.runtime.acquire = lambda operation: ModelRuntime.acquire(self.runtime, operation)
         self.runtime.release = lambda: ModelRuntime.release(self.runtime)
         self.runtime.shutdown_stack = lambda submit: ModelRuntime.shutdown_stack(self.runtime, submit)
         self.server = object.__new__(GatewayServer)
         self.server.runtime = self.runtime
+        self.server.inkling_wait = InklingWait(self.runtime)
         self.server.server_port = 4141
         self.server.request_flow = RequestFlow()
         self.server.control_key = 'c' * 48
@@ -224,18 +231,22 @@ class GatewayStopGenerationTests(unittest.TestCase):
         return handler._json.call_args.args
 
     def test_replacement_gateway_refuses_stale_stop_without_effects(self):
+        epoch = self.server.inkling_wait._epoch
         status, _ = self.request({'expected_generation': 'generation-1'})
         self.assertEqual(status, 409)
+        self.assertEqual(self.server.inkling_wait._epoch, epoch)
         self.runtime._stop_current.assert_not_called()
         self.assertEqual(self.runtime.admission_state, 'open')
         self.assertFalse(self.runtime.lock.locked())
         self.assertFalse((self.state / 'stop-intent.json').exists())
 
     def test_missing_or_malformed_generation_cannot_stop_stack(self):
+        epoch = self.server.inkling_wait._epoch
         for body in ({}, {'expected_generation': ''}, {'expected_generation': None},
                      {'expected_generation': 2}, {'expected_generation': ['generation-2']}):
             with self.subTest(body=body):
                 self.assertEqual(self.request(body)[0], 400)
+                self.assertEqual(self.server.inkling_wait._epoch, epoch)
         self.runtime._stop_current.assert_not_called()
         self.assertEqual(self.runtime.admission_state, 'open')
         self.assertFalse((self.state / 'stop-intent.json').exists())
@@ -258,8 +269,10 @@ class GatewayStopGenerationTests(unittest.TestCase):
             self.runtime.release()
 
     def test_matching_generation_still_seals_admission_and_submits_intent(self):
+        epoch = self.server.inkling_wait._epoch
         status, body = self.request({'expected_generation': 'generation-2'})
         self.assertEqual(status, 200)
+        self.assertGreater(self.server.inkling_wait._epoch, epoch)
         self.assertEqual(body, {'status': 'stopping', 'generation': 'generation-2'})
         self.runtime._stop_current.assert_called_once_with()
         self.assertEqual(self.runtime.admission_state, 'stopping')
