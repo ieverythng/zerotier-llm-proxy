@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
@@ -153,23 +154,30 @@ def check_resident(engine, cap, sample):
 
 
 def desktop_probe(infer, context):
-    install = Path(os.environ['LOCALAPPDATA'])/'Programs/DeepSeek Harness'
+    local_app_data = os.environ.get('LOCALAPPDATA')
+    if not local_app_data:
+        raise RuntimeError('Installed Desktop runtime unavailable; no probe run.')
+    install = Path(local_app_data)/'Programs/DeepSeek Harness'
     executable = install/'DeepSeek Harness.exe'
     if not executable.is_file():
         raise RuntimeError('Installed Desktop runtime unavailable; no probe run.')
     client = Path(__file__).with_name('civilian_probe.cjs')
-    env = {k:os.environ[k] for k in ('SystemRoot','TEMP','TMP','LOCALAPPDATA','USERPROFILE') if k in os.environ}
+    env = {k:os.environ[k] for k in ('SystemRoot','TEMP','TMP') if k in os.environ}
     env['ELECTRON_RUN_AS_NODE'] = '1'
     with probe_endpoint(infer) as end:
         data = dict(port=end.server_port, token=end.key, question=QUESTION, model=MODEL, cap=CAP, context=context)
-        proc = subprocess.run([str(executable),str(client)],input=json.dumps(data),env=env,capture_output=True,
-                              text=True,encoding='utf-8',timeout=40)
         # Never surface arbitrary SDK exceptions or subprocess output: they can include request data.
+        try:
+            proc = subprocess.run([str(executable),str(client)],input=json.dumps(data),env=env,capture_output=True,
+                                  text=True,encoding='utf-8',timeout=40)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise RuntimeError('Desktop adapter did not complete this invocation; no retry or fallback.') from None
         if proc.returncode or end.expected_usage is None:
             raise RuntimeError('Desktop adapter did not verify this invocation; no retry or fallback.')
         try:
             result = json.loads(proc.stdout)
-            if (result['model'] != MODEL or result['provider'] != 'watson-civilian-probe' or result['answer'].strip()!=EXPECTED or
+            if (not isinstance(result['version'], str) or not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][\w.+-]{1,60})?', result['version'], re.ASCII) or
+                    result['model'] != MODEL or result['provider'] != 'watson-civilian-probe' or result['answer'].strip()!=EXPECTED or
                     result['finish']!='stop' or tuple(result['usage']) != end.expected_usage):
                 raise ValueError('mismatch')
         except (AttributeError, KeyError, TypeError, ValueError):

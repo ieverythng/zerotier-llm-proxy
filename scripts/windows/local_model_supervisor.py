@@ -211,12 +211,13 @@ class SupervisorLock:
     def __enter__(self):
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.file = (self.state_dir / 'supervisor.lock').open('a+b')
-        self.file.seek(0)
-        if self.file.read(1) == b'':
-            self.file.write(b'0')
-            self.file.flush()
-        self.file.seek(0)
         try:
+            # Windows denies even reading byte zero while another process owns
+            # its lock. Inspect length instead and always attempt the same byte.
+            if os.fstat(self.file.fileno()).st_size == 0:
+                self.file.write(b'0')
+                self.file.flush()
+            self.file.seek(0)
             if os.name == 'nt':
                 import msvcrt
                 msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)

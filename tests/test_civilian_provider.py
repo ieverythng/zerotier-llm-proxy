@@ -1,7 +1,9 @@
 import http.client
 import json
+import os
+import subprocess
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from local_stack.civilian_measure import EXPECTED, QUESTION
 from local_stack.civilian_provider import CAP, MODEL, probe_endpoint, desktop_probe
@@ -57,7 +59,6 @@ class OneShotProvider(unittest.TestCase):
         self.infer.assert_called_once()
 
     def test_installed_desktop_adapter_selects_and_calls_isolated_model(self):
-        import os
         from pathlib import Path
         if not (Path(os.environ.get('LOCALAPPDATA',''))/'Programs/DeepSeek Harness/DeepSeek Harness.exe').is_file():
             self.skipTest('packaged DSH Desktop unavailable')
@@ -65,3 +66,19 @@ class OneShotProvider(unittest.TestCase):
         result=desktop_probe(self.infer,8192)
         self.infer.assert_called_once_with(QUESTION,cap=CAP,timeout=20)
         self.assertEqual((result['fresh_input'],result['actual_output'],result['total_tokens']),(32,6,43))
+
+    def test_child_timeout_is_scrubbed_and_never_retried(self):
+        marker = 'fixture-stderr-not-for-display'
+        with patch.dict(os.environ, {'LOCALAPPDATA':'fixture-app-data','USERPROFILE':'fixture-profile',
+                                     'CIVILIAN_ONE_USE':'fixture-not-the-issued-bearer','HTTPS_PROXY':'fixture-proxy'}), \
+                patch('local_stack.civilian_provider.Path.is_file',return_value=True), \
+                patch('local_stack.civilian_provider.subprocess.run',side_effect=subprocess.TimeoutExpired(
+                    'fixture executable',40,output=marker,stderr=marker)) as child:
+            with self.assertRaisesRegex(RuntimeError,'no retry or fallback') as failure:
+                desktop_probe(self.infer,8192)
+        self.assertNotIn(marker,str(failure.exception))
+        self.assertTrue(failure.exception.__suppress_context__)
+        child.assert_called_once()
+        self.assertLessEqual(child.call_args.kwargs['env'].keys(), {'SystemRoot','TEMP','TMP','ELECTRON_RUN_AS_NODE'})
+        self.assertEqual(child.call_args.kwargs['env']['ELECTRON_RUN_AS_NODE'],'1')
+        self.infer.assert_not_called()

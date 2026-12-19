@@ -666,6 +666,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if headers_sent:
                 self.close_connection = True
             else:
+                # The upstream context has unwound. A client seeing this final
+                # HTTP error may immediately submit another independent request.
+                release_admission()
                 self._error(exc)
         finally:
             try:
