@@ -261,19 +261,17 @@ class GatewayServer(ThreadingHTTPServer):
         # The loopback listener may have been replaced since the client's preflight.
         if expected_generation != record["generation"]:
             raise StackError("Supervisor generation changed; nothing was stopped.", 409)
-        # A stale Stop Stack aimed at a previous gateway must not cancel
-        # this generation's waiters. Invalidate before acquiring runtime locks.
-        if not defer_invalidation:
-            self.inkling_wait.invalidate()
-        else:
-            # Only guarded handoff defers it. Its authenticated source/receipt
-            # comparison must succeed under the exclusive slot before any waiter changes.
+        # A guarded stop must match the reviewed worker under exclusive
+        # admission before invalidating anyone else's pending request.
+        if defer_invalidation:
             if before_stop is None or override is not None:
                 raise StackError('No guarded handoff comparison supplied.',400)
             compare = before_stop
             def before_stop():
                 compare()
                 self.inkling_wait.invalidate()
+        elif override!='abort':
+            self.inkling_wait.invalidate()
         def submit():
             # Revalidate after model unload; supervisor ownership may have changed.
             current, current_gateway, current_key = self._stop_owner()
@@ -290,8 +288,13 @@ class GatewayServer(ThreadingHTTPServer):
                 if current != record or actual != gateway or any(
                     not e.get('identity') or process_identity(e['pid']) != e['identity'] for e in record.get('children', [])):
                     raise StackError('Recorded supervisor children changed; override refused.',409)
-            return self.runtime.force_override(expected_generation, verify_owner, request_id=request_id,
-                                               submit_stop=submit if override=='force' else None)
+            result = self.runtime.force_override(expected_generation, verify_owner, request_id=request_id,
+                                                 submit_stop=submit if override=='force' else None)
+            # Only after the exact request lease succeeded and the state lock
+            # was released. A stale same-generation abort must leave waiters alone.
+            if override=='abort':
+                self.inkling_wait.invalidate()
+            return result
         if before_stop is not None:
             return self.runtime.shutdown_stack(submit,before_stop=before_stop)
         return self.runtime.shutdown_stack(submit)

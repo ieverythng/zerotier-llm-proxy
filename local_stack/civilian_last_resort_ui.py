@@ -15,12 +15,16 @@ class Target:
     generation: str
     action: str
     request_id: str | None = None
+    poly_epoch: str | None = None
 
     def valid(self):
         if self.owner not in ('compact','shared') or self.action not in ('abort','force-stop'):
             return False
         pattern = (r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}' if self.owner == 'compact' else r'[0-9a-f]{48}')
         if not isinstance(self.generation,str) or not re.fullmatch(pattern,self.generation):
+            return False
+        if self.poly_epoch is not None and (self.owner!='shared' or self.action!='abort'
+                or not isinstance(self.poly_epoch,str) or not re.fullmatch('[0-9a-f]{16}',self.poly_epoch)):
             return False
         if self.action == 'force-stop':
             return self.request_id is None
@@ -36,6 +40,8 @@ def review(target, observe, *, read=input, tell=print):
     tell(f'Last resort: {action} for {target.owner} generation {target.generation}.')
     if target.request_id:
         tell(f'Exact active request: {target.request_id}.')
+        if target.owner == 'shared':
+            tell('Abort unloads the worker and blocks new requests. After the handler exits, use S to stop the stack before restarting.')
     tell('May terminate the shared native worker and interrupt inference. Queued work is not retried. No automatic restart or fallback.')
     try:
         if read(f'Type {action} to confirm this exact target (Enter cancels): ').strip().upper() != action or observe() != target:

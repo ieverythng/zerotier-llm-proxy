@@ -1,8 +1,9 @@
-"""One confirmed managed swap; never force an owner or start over uncertainty."""
+"""Verified shared shutdown and managed swaps; never start over uncertainty."""
 from dataclasses import dataclass
 import json
+from pathlib import Path
 from . import civilian_compact_deck as compact
-from .civilian_profiles import COMPACT_BACKEND, COMPACT_MODEL, COMPACT_TOTAL
+from .civilian_profiles import COMPACT_BACKEND, COMPACT_MODEL, COMPACT_TOTAL, POLY_MODEL, POLY_CONTEXT
 from .registry import StackError
 from .runtime import listener_process, process_exit_verified
 
@@ -102,6 +103,41 @@ def observe(life, configuration):
     if configuration.get('decoding') or configuration.get('runtime_settings'):
         raise StackError('Custom runtime/decoding overrides are not part of this swap.',409)
     return SwapPlan(_observe(life),t)
+
+
+def poly_processes(life, epoch):
+    """The gateway owns the bridge handle. Also identify the native job child.
+
+    These identities are for observation only. The Deck never signals a PID.
+    """
+    from .civilian_balanced_deck import _local_file
+    from .request_flow import OwnedBackendMetrics
+    marker = life.state_dir/'owned-model.json'
+    if (life.state_dir != life.runtime_root/'.runtime/local-stack'
+            or life.client.base_url != 'http://127.0.0.1:4141'):
+        raise StackError('Unverified local Watson stack.',409)
+    row = json.loads(_local_file(marker,65536))
+    bridge = {'pid':row['pid'],'identity':row['identity']}
+    native = row.get('native_worker')
+    if (row.get('model') != POLY_MODEL or row.get('context') != POLY_CONTEXT or not epoch
+            or OwnedBackendMetrics.resident_epoch(row) != epoch or not life._alive(bridge)
+            or listener_process(18081) != bridge or not life._alive(native)
+            or life.parent_of(native['pid']) != bridge['pid']
+            or Path(native['identity']['executable']).name.lower() != 'strata-poly.exe'):
+        raise StackError('Unbound worker changed. No action sent.',409)
+    return bridge, native
+
+
+def verify_poly_exit(life, processes):
+    # Closing the bridge also closes its Windows Job. A response about the
+    # bridge alone is not evidence that the actual GPU worker is gone.
+    deadline = life.clock()+5
+    while not all(process_exit_verified(entry) for entry in processes):
+        if life.clock() >= deadline:
+            raise StackError('Unbound worker exit unverified. Do not retry automatically.',503)
+        life.sleep(.1)
+    if not _ports_clear(life,(18081,)):
+        raise StackError('Backend listener still present. No further action taken.',503)
 
 
 def _stop_shared(life, source):

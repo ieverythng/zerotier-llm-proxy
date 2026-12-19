@@ -60,7 +60,8 @@ def stop_source(server, expected):
     def compare():
         if current_source(server) != expected or (expected['model'] is None and expected['instance'] is not None):
             raise StackError('The reviewed resident changed. No stop was requested.',409)
-    return server.stop_stack(expected['generation'],before_stop=compare)
+        _require_idle_traffic(server)
+    return server.stop_stack(expected['generation'],before_stop=compare,defer_invalidation=True)
 
 
 def load_fresh(server, body):
@@ -83,6 +84,10 @@ def _exclusive(server, generation):
             or r.admission_state != 'open' or r.wide_guard is not None or r.wide_fault
             or any(runtime.listener_pids(p,include_wildcard=True) != [] for p in (8080,18441,18481,18482,18483))):
         raise StackError('An exclusive managed Watson gateway could not be verified.',409)
+    _require_idle_traffic(server)
+
+
+def _require_idle_traffic(server):
     c = server.request_flow.snapshot()['counters']
     if c['active'] or c['ingress'] != sum(c[k] for k in ('completed','cancelled','failed','rejected')):
         raise StackError('Gateway traffic is pending. Wait until it finishes.',409)

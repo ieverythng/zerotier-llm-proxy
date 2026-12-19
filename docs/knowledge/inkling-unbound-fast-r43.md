@@ -16,6 +16,11 @@
 
 **Regular or Personal?** Use the regular command for monitoring and switching. Add `-Personal` to use your private catalog revisions. `P` opens a draft; typing `SAVE` publishes it locally. You can change allowed defaults, priorities and thresholds or create supported context/output variants. Selecting a preset or previewing a context does not save that draft. Unbound stays an explicit, fixed, nondefault choice. Both views use the same gateway. Reopen an older terminal after updating the Deck.
 
+**Stop or abort.** In either Deck, highlight Unbound or Classic in the main view (`G` returns from graphs). The top row shows availability. The confirmation identifies the **actual** shared stack or request, not the highlighted preset. Enter without typing cancels.
+
+- **S → `STOP`** closes the verified idle model and gateway for all clients. The terminal stays open. Busy stops are refused, never queued or forced. `Q` just detaches.
+- **A → `ABORT`** (`X` also works) is a last resort for one verified active inference. It unloads the worker and blocks new requests; it does not guarantee downstream cancellation. Wait for the handler to finish, then use **S → `STOP`** before restarting. No automatic retry or restart. `A abort (idle)` means there is no request to abort. A dash means the action is unavailable.
+
 **Gateway traffic.** The pulse means the gateway observed an admitted request. Headroom and LiteLLM show the configured path, not separately measured activity. A short inference can complete between polls: its outcome stays visible for up to five seconds on the same worker. Gateway totals cover inference and benchmark posts since that gateway started, across model changes. “Completed” means transport completed, not that the answer was correct. Backend measurements are sampled separately and reset with the worker. `G` is host monitoring, not per-request attribution.
 
 The route is Gateway → Headroom (18083) → LiteLLM (18082) → supervised PolyStrata bridge (18081). Only the gateway is the client interface. A request to a different alias can change the resident when idle. Overlapping work can return 409; let the active step finish rather than issuing blind retries. No general-purpose queue or multi-user cache guarantee.

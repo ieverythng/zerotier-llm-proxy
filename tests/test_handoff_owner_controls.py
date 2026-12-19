@@ -41,6 +41,34 @@ def fixture(*, native=False, empty=False):
 
 
 class HandoffOwnerControls(unittest.TestCase):
+    def test_abort_invalidates_waiters_only_after_the_request_lease_was_accepted(self):
+        gateway,runtime,_,_=fixture()
+        runtime.force_override=Mock(side_effect=StackError('Selected inference is no longer active.',409))
+        with self.assertRaisesRegex(StackError,'no longer active'):
+            gateway.abort_inference('fixture-old','req-1')
+        gateway.inkling_wait.invalidate.assert_not_called()
+        def accepted(generation,verify_owner,**kw):
+            gateway.inkling_wait.invalidate.assert_not_called()
+            self.assertEqual(kw['request_id'],'req-2')
+            runtime.admission_state='aborted'
+            return {'status':'aborted'}
+        runtime.force_override.side_effect=accepted
+        self.assertEqual(gateway.abort_inference('fixture-old','req-2'),{'status':'aborted'})
+        gateway.inkling_wait.invalidate.assert_called_once()
+
+    def test_deck_stop_leaves_waiters_alone_on_changed_source_or_new_traffic(self):
+        from local_stack.managed_swap_control import stop_source
+        from local_stack.request_flow import RequestFlow
+        gateway,runtime,_,_=fixture(empty=True)
+        gateway.request_flow=RequestFlow('fixture-old')
+        source=dict(generation='fixture-old',model=None,context=None,instance=None,direct=False)
+        runtime.shutdown_stack.side_effect=lambda submit,*,before_stop:before_stop()
+        with self.assertRaises(StackError): stop_source(gateway,dict(source,instance='changed'))
+        gateway.inkling_wait.invalidate.assert_not_called()
+        gateway.request_flow.begin('inference')
+        with self.assertRaisesRegex(StackError,'pending'): stop_source(gateway,source)
+        gateway.inkling_wait.invalidate.assert_not_called()
+
     @patch('local_stack.gateway.handoff_return.configuration_stamp', return_value='fixture-stamp')
     def test_return_source_requires_actual_llama_child_listener(self, stamp):
         gateway, runtime, _, worker = fixture()

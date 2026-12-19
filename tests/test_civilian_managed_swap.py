@@ -185,8 +185,9 @@ class ManagedSwapTests(unittest.TestCase):
     def test_stale_resident_compare_happens_inside_gateway_admission(self):
         runtime=SimpleNamespace(state_lock=__import__('threading').RLock(),record=None,child=None,_listener_present=lambda:False)
         server=SimpleNamespace(runtime=runtime,_stop_owner=lambda:({'generation':'stable'},None,None),direct=False)
-        server.stop_stack=Mock(side_effect=lambda _,before_stop:before_stop())
+        server.stop_stack=Mock(side_effect=lambda _,before_stop,defer_invalidation:before_stop())
         with self.assertRaisesRegex(StackError,'resident changed'): g.stop_source(server,CLASSIC.gateway_body())
+        self.assertIs(server.stop_stack.call_args.kwargs['defer_invalidation'],True)
         def load(m,n,before_load): return before_load()
         runtime.load=Mock(side_effect=load)
         with self.assertRaisesRegex(StackError,'destination changed'):

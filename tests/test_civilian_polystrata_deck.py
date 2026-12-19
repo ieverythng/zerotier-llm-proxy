@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import json
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -37,6 +38,19 @@ def pair(source):
     gateway=state['gateway_status']
     gateway.update(inkling_transition=1,active_model=source['model'])
     gateway['models'].append(dict(id=CLASSIC_MODEL,context=POLY_CONTEXT,context_verified=True,max_output_tokens=POLY_OUTPUT))
+    return state
+
+
+def controlled(source=READY, request=None):
+    state = pair(source) if source['model'] else owner()
+    gw = state['gateway_status']
+    epoch = 'c'*16 if source['model'] else None
+    active = [dict(id=request,kind='inference',model=source['model'],worker_epoch=epoch)] if request else []
+    counters = dict(ingress=len(active),active=len(active),completed=0,failed=0,rejected=0,cancelled=0)
+    gw.update(resident_epoch=epoch, busy=bool(active), operation='inference' if active else None,
+              request_flow=dict(generation=GEN,route='headroom_litellm',active=active,counters=counters),
+              override=dict(available=True,abort_unloads_native=True,active_request_id=request))
+    state.update(gw)
     return state
 
 
@@ -248,6 +262,143 @@ class PolyDeckTests(unittest.TestCase):
         life=fake_life(owner(ready=True),READY); answer=Mock()
         self.terminal(iter(['enter','q']),answer,life)
         answer.assert_not_called(); life.client.load_fresh.assert_not_called()
+
+    def test_operator_keys_visible_even_after_a_notice_in_both_decks(self):
+        with TemporaryDirectory() as tmp:
+            for personal in (None,PersonalCatalog(tmp)):
+                for source,preset in ((READY,POLY_MODEL),(CLASSIC,'inkling-classic-150k')):
+                    for request in (None,'req-9'):
+                        deck=RelayDeck(self.catalog,'watson',preset,personal=personal)
+                        state=controlled(source,request)
+                        state['request_flow'].update(observed_at=self.now.isoformat(),
+                            nodes={'gateway':dict(source='observed',state='active' if request else 'idle')})
+                        deck.observe(state,self.now)
+                        deck.key('l',self.now)
+                        for width,height in ((40,16),(62,20),(80,24),(120,28)):
+                            buf=StringIO()
+                            Console(file=buf,width=width,height=height,color_system=None).print(deck.render(width,self.now,height))
+                            rows=buf.getvalue().splitlines()
+                            self.assertLessEqual(len(rows),height)
+                            self.assertIn('A abort' if request else 'A abort (idle)',rows[0])
+                            self.assertIn('S stop (busy)' if request else 'S stop stack',rows[0])
+                        if request:
+                            self.assertEqual(deck.key('a',self.now),'last-resort-abort')
+                            self.assertEqual(deck.key('x',self.now),'last-resort-abort')
+                            self.assertIsNone(deck.key('s',self.now));self.assertIn('busy',deck.notice.lower())
+                        else:
+                            self.assertIsNone(deck.key('a',self.now));self.assertIn('abort',deck.notice.lower())
+                            self.assertEqual(deck.key('s',self.now),'review-stack-stop')
+                        if source==READY:
+                            self.assertIsNone(deck.key('f',self.now))
+
+    def test_stack_controls_refuse_conflicts_stale_polls_and_unbound_faked_requests(self):
+        for request,key in ((None,'s'),('req-9','a')):
+            self.deck.observe(controlled(request=request),self.now)
+            self.assertIsNone(self.deck.key(key,self.now+timedelta(seconds=7)))
+            for changed in (dict(owned=False),dict(direct=True),dict(generation='d'*48),dict(compact_owner={}),
+                            dict(direct_listener_unverified=True),dict(balanced_ready=True)):
+                self.deck.observe({**controlled(request=request),**changed},self.now)
+                self.assertIsNone(self.deck.key(key,self.now))
+        for changed in (dict(id='req-10'),dict(kind='benchmark'),dict(worker_epoch='b'*16),dict(model=CLASSIC_MODEL)):
+            state=controlled(request='req-9');state['request_flow']['active'][0].update(changed)
+            self.deck.observe(state,self.now)
+            self.assertIsNone(self.deck.key('a',self.now))
+        state=controlled();state['request_flow']['counters']['ingress']=1
+        self.deck.observe(state,self.now);self.assertIsNone(self.deck.key('s',self.now))
+
+    def test_abort_confirmation_pins_exact_request_and_worker_and_does_not_stop_stack(self):
+        life=fake_life(controlled(request='req-9'),READY)
+        sent=threading.Event()
+        def dispatch(lifecycle,target):
+            sent.set();return 'verified test receipt'
+        with patch('local_stack.civilian_deck.dispatch_last_resort',side_effect=dispatch) as action:
+            for reply in ('','STOP','y'):
+                answer=Mock(return_value=reply)
+                self.terminal(iter(['a','q']),answer,life)
+                answer.assert_called_once();action.assert_not_called()
+            def changed(prompt):
+                life.status.return_value=controlled(request='req-10');return 'ABORT'
+            self.terminal(iter(['a','q']),changed,life);action.assert_not_called()
+            def keys():
+                yield 'a';self.assertTrue(sent.wait(2));yield 'q'
+            self.terminal(keys(),lambda _:'ABORT',life)
+            action.assert_called_once()
+            t=action.call_args.args[1]
+            self.assertEqual((t.generation,t.request_id,t.action,t.poly_epoch),(GEN,'req-10','abort','c'*16))
+            life.client.stop_stack.assert_not_called();life.start_fresh.assert_not_called()
+
+    def test_stop_confirms_the_live_owner_and_never_queues_or_forces(self):
+        from local_stack.civilian_managed_swap import Source
+        before=Source('shared',**CLASSIC)
+        life=fake_life(controlled(CLASSIC),CLASSIC)  # Unbound highlighted, Classic served.
+        sent=threading.Event()
+        with patch('local_stack.civilian_managed_swap.listener_process',return_value=None), \
+             patch('local_stack.civilian_managed_swap._stop_shared',side_effect=lambda *a:sent.set()) as stop:
+            for reply in ('','y','FORCE STOP','ABORT'):
+                answer=Mock(return_value=reply)
+                self.terminal(iter(['s','q']),answer,life)
+                answer.assert_called_once();self.assertIn(CLASSIC_MODEL,answer.call_args.args[0]);stop.assert_not_called()
+            changed=threading.Event()
+            def replacement():
+                changed.set();return {**CLASSIC,'instance':'f'*64}
+            def confirm(prompt):
+                life.client.managed_swap_source.side_effect=replacement;return 'STOP'
+            def replace_keys():
+                yield 's';self.assertTrue(changed.wait(2));yield 'q'
+            self.terminal(replace_keys(),confirm,life)
+            life.client.managed_swap_source.side_effect=None
+            stop.assert_not_called()
+            def keys():
+                yield 's';self.assertTrue(sent.wait(2));yield 'q'
+            self.terminal(keys(),lambda _:'STOP',life)
+            stop.assert_called_once_with(life,before)
+            life.client.stop_stack.assert_not_called();life.start_fresh.assert_not_called()
+        state=controlled(EMPTY);state['gateway_status']['admission_state']='aborted'
+        self.deck.observe(state,self.now);self.assertEqual(self.deck.key('s',self.now),'review-stack-stop')
+
+    def test_abort_verifies_native_exit_and_does_not_repeat_a_failed_acknowledgement(self):
+        from local_stack.civilian_deck import dispatch_last_resort
+        from local_stack.request_flow import OwnedBackendMetrics
+        from local_stack.registry import StackError
+        bridge=dict(pid=21,identity=dict(created='1',executable='python.exe'))
+        native=dict(pid=22,identity=dict(created='2',executable='strata-poly.exe'))
+        row=dict(**bridge,model=POLY_MODEL,context=POLY_CONTEXT,ready=True,native_worker=native)
+        epoch=OwnedBackendMetrics.resident_epoch(row)
+        state=controlled(request='req-7');state['gateway_status']['resident_epoch']=epoch
+        state['request_flow']['active'][0]['worker_epoch']=epoch
+        target=last_resort_target(state,'abort')
+        self.assertIsNotNone(target)
+        life=fake_life(state,READY)
+        life._alive=Mock(return_value=True);life.parent_of=Mock(return_value=20)
+        life.abort_inference=Mock(return_value=dict(status='aborted',generation=GEN,request_id='req-7',
+                                                    native_closed=True,proxy_cancel_confirmed=False))
+        life.clock=Mock(side_effect=[0,10,20])
+        with patch('local_stack.civilian_balanced_deck._local_file',return_value=json.dumps(row).encode()), \
+             patch('local_stack.civilian_managed_swap.listener_process',return_value=bridge) as port, \
+             patch('local_stack.civilian_managed_swap.process_exit_verified') as closed:
+            with self.assertRaises(StackError): dispatch_last_resort(life,target)
+            life.abort_inference.assert_not_called()
+            life.parent_of.return_value=21
+            closed.side_effect=[True,False]
+            with self.assertRaisesRegex(StackError,'worker exit unverified'): dispatch_last_resort(life,target)
+            life.abort_inference.assert_called_once_with(GEN,'req-7')
+            self.assertEqual([call.args[0] for call in closed.call_args_list],[bridge,native])
+            life.abort_inference.reset_mock();closed.side_effect=[True,True];port.side_effect=[bridge,None]
+            self.assertIn('Worker closed',dispatch_last_resort(life,target))
+            life.abort_inference.assert_called_once_with(GEN,'req-7')
+        life.client.stop_stack.assert_not_called();life.start_fresh.assert_not_called()
+
+    def test_stop_rechecks_traffic_after_confirmation_and_never_retargets_or_forces(self):
+        from local_stack.civilian_deck import _stop_stack, _stop_target
+        from local_stack.civilian_managed_swap import Source
+        life=fake_life(controlled(),READY)
+        target=_stop_target(life.status())
+        with patch('local_stack.civilian_deck.poll',return_value=(controlled(request='req-9'),self.now,None)), \
+             patch('local_stack.civilian_managed_swap._stop_shared') as stop:
+            with self.assertRaisesRegex(RuntimeError,'busy'):
+                _stop_stack(life,target,Source('shared',**READY))
+            stop.assert_not_called();life.client.managed_swap_source.assert_not_called()
+        life.client.stop_stack.assert_not_called();life.start_fresh.assert_not_called()
 
     def test_confirmed_inkling_switch_both_ways_requires_switch_not_load(self):
         for before,after,preset in ((READY,CLASSIC,'inkling-classic-150k'),(CLASSIC,READY,POLY_MODEL)):

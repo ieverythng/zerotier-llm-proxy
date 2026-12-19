@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import re
 import sys
 import threading
 import time
@@ -121,15 +122,32 @@ def last_resort_target(status, action):
     if status.get('owned') is not True or status.get('running') is not True or status.get('state') != 'running':
         return None
     gw = status.get('gateway_status')
-    if not isinstance(gw, dict) or gw.get('active_model') == POLY_MODEL:
+    if not isinstance(gw, dict):
         return None
     info = gw.get('override')
     generation = status.get('generation')
     if not isinstance(info,dict) or info.get('available') is not True or gw.get('supervisor_generation') != generation:
         return None
-    if action=='abort' and info.get('abort_unloads_native') is not True:
+    if action=='abort' and (info.get('abort_unloads_native') is not True or not valid_model_id(gw.get('active_model'))
+            or gw.get('model_ready') is not True or gw.get('busy') is not True or status.get('busy') is not True):
         return None
-    target = Target('shared',generation,action,info.get('active_request_id') if action=='abort' else None)
+    request = info.get('active_request_id') if action=='abort' else None
+    epoch = None
+    if gw.get('active_model') == POLY_MODEL:
+        # A bridge-level override alone does not identify a PolyStrata request.
+        # Match the admitted inference, not a loading slot, benchmark or preview.
+        epoch = gw.get('resident_epoch')
+        flow = gw.get('request_flow')
+        if (action!='abort' or not epoch or _poly_gateway(status) is None
+                or gw.get('context')!=POLY_CONTEXT or gw.get('operation')!='inference'
+                or not isinstance(flow,dict) or flow.get('generation')!=generation or flow.get('route')!='headroom_litellm'):
+            return None
+        active = flow.get('active')
+        if (not isinstance(active,list) or len(active)!=1 or not isinstance(active[0],dict)
+                or active[0].get('kind')!='inference' or active[0].get('id')!=request
+                or active[0].get('model')!=POLY_MODEL or active[0].get('worker_epoch')!=epoch):
+            return None
+    target = Target('shared',generation,action,request,epoch)
     return target if target.valid() else None
 
 
@@ -139,16 +157,93 @@ def dispatch_last_resort(lifecycle, target):
         override(lifecycle,target)
         return 'Compact native worker and dedicated frontend verified closed. No restart.'
     if target.action == 'abort':
+        from .civilian_managed_swap import poly_processes, verify_poly_exit
+        processes = poly_processes(lifecycle,target.poly_epoch) if target.poly_epoch else None
         receipt = lifecycle.abort_inference(target.generation,target.request_id)
         if (receipt.get('status')=='aborted' and receipt.get('generation')==target.generation
                 and receipt.get('request_id')==target.request_id and receipt.get('native_closed') is True
                 and receipt.get('proxy_cancel_confirmed') is False):
-            return 'Native worker verified closed; proxy cancellation not confirmed. Admission sealed; ordinary Stop after handler release.'
+            if processes:
+                verify_poly_exit(lifecycle,processes)
+            return 'Worker closed. S stop stack when idle. New work blocked; proxy cancellation not confirmed.'
     else:
         receipt = lifecycle.force_stop(target.generation)
         if receipt.get('status')=='stopped' and receipt.get('state')=='stopped' and receipt.get('running') is False:
             return 'Selected Watson generation verified stopped. No restart.'
     raise RuntimeError('No verified override receipt.')
+
+
+@dataclass(frozen=True)
+class _StopTarget:
+    generation: str
+    model: str | None
+    context: int | None
+    epoch: str | None
+
+
+def _stop_target(status):
+    """An idle, authenticated managed stack, independent of the picker."""
+    gw = status.get('gateway_status')
+    generation = status.get('generation')
+    if (status.get('state')!='running' or status.get('owned') is not True or status.get('running') is not True
+            or status.get('direct') is not False or status.get('compact_owner') is not None
+            or status.get('balanced_ready') or status.get('direct_listener_unverified')
+            or not isinstance(generation,str) or not re.fullmatch('[0-9a-f]{48}',generation)
+            or not isinstance(gw,dict) or gw.get('supervisor_generation')!=generation
+            or gw.get('admission_state') not in ('open','aborted') or gw.get('operation') is not None
+            or status.get('busy') is not False or gw.get('busy') is not False):
+        return None
+    flow = gw.get('request_flow')
+    if (not isinstance(flow,dict) or flow.get('generation')!=generation or flow.get('route')!='headroom_litellm'
+            or flow.get('active')!=[]):
+        return None
+    counters = flow.get('counters')
+    terminal = ('completed','cancelled','failed','rejected')
+    if (not isinstance(counters,dict) or any(type(counters.get(k)) is not int or counters[k]<0
+            for k in ('ingress','active',*terminal)) or counters['active']
+            or counters['ingress']!=sum(counters[k] for k in terminal)):
+        return None
+    model,context,epoch = gw.get('active_model'),gw.get('context'),gw.get('resident_epoch')
+    if model is None:
+        if 'active_model' not in gw or gw.get('model_ready') is not False or context is not None or epoch is not None:
+            return None
+    elif (gw.get('admission_state')!='open' or not valid_model_id(model) or gw.get('model_ready') is not True
+          or type(context) is not int or context<=0 or not isinstance(epoch,str) or not re.fullmatch('[0-9a-f]{16}',epoch)
+          or model==POLY_MODEL and (_poly_gateway(status) is None or context!=POLY_CONTEXT)):
+        return None
+    return _StopTarget(generation,model,context,epoch)
+
+
+def _review_stop(lifecycle, target):
+    # Stopping Watson does not require the separate Compact CLI to be installed.
+    from .civilian_managed_swap import NATIVE_PORTS, Source, _ports_clear
+    status,stamp,_ = poll(lifecycle,sample_memory=False)
+    if (not target or _stop_target(status)!=target or not _ports_clear(lifecycle,NATIVE_PORTS)
+            or lifecycle.client.base_url!='http://127.0.0.1:4141'
+            or lifecycle.state_dir!=lifecycle.runtime_root/'.runtime/local-stack'
+            or lifecycle.registry_path!=lifecycle.runtime_root/'config/models.json'
+            or Path(status['registry_path']).resolve()!=lifecycle.registry_path):
+        raise RuntimeError('Stack changed or busy. No stop sent.')
+    source = Source('shared',**lifecycle.client.managed_swap_source())
+    if (source.generation!=target.generation or source.model!=target.model or source.context!=target.context
+            or source.direct is not False or not fresh(stamp,datetime.now(timezone.utc))
+            or (source.model is None and source.instance is not None)
+            or (source.model is not None and (not isinstance(source.instance,str) or not re.fullmatch('[0-9a-f]{64}',source.instance)))):
+        raise RuntimeError('Reviewed worker not verified. No stop sent.')
+    return source
+
+
+def _stop_stack(lifecycle, target, reviewed):
+    from .civilian_managed_swap import _stop_shared, poly_processes, verify_poly_exit
+    if _review_stop(lifecycle,target)!=reviewed:
+        raise RuntimeError('Reviewed worker changed. No stop sent.')
+    processes = poly_processes(lifecycle,target.epoch) if reviewed.model==POLY_MODEL else None
+    # This endpoint compares the generation AND instance under the admission
+    # lock. Never fall back to a plain stop, force-stop, or queued shutdown.
+    _stop_shared(lifecycle,reviewed)
+    if processes:
+        verify_poly_exit(lifecycle,processes)
+    return 'Watson stack stopped. Deck still open.'
 
 
 def _poly_advertised(gateway):
@@ -317,6 +412,23 @@ class RelayDeck:
             self.pending = None
             self.notice = 'Cancelled. No model was started or sent to the background.'
             return
+        if key in ('a','s') and self._shared_keys():
+            self.pending = None
+            if not fresh(self.poll_started,now):
+                self.notice = 'Wait for fresh Watson status.'
+                return
+            if key == 'a':
+                target = last_resort_target(self.status,'abort')
+                if target and target.owner=='shared':
+                    return 'last-resort-abort'
+                self.notice = 'No verified request to abort.'
+            elif _stop_target(self.status):
+                return 'review-stack-stop'
+            elif self._gateway().get('busy') is True:
+                self.notice = 'Stack busy. Stop not queued.'
+            else:
+                self.notice = 'Stop needs a verified idle stack.'
+            return
         if key in ('x','f'):
             self.pending = None
             action = 'abort' if key == 'x' else 'force-stop'
@@ -340,7 +452,7 @@ class RelayDeck:
                                      repository=self.repository, context=context)
             self.notice = f'Selected {context:,} context · preview only. Enter reviews the managed switch.'
             return
-        if self.selection['requested_configuration']['backend_kind'] == POLY_BACKEND and key in ('enter','m','a','b','s','w','v','y'):
+        if self.selection['requested_configuration']['backend_kind'] == POLY_BACKEND and key in ('enter','m','b','w','v','y'):
             self.pending = None
             if key != 'enter':
                 self.notice = 'Use Enter to review Load or a stock Classic switch.'
@@ -590,7 +702,10 @@ class RelayDeck:
         elif s.get('direct_listener_unverified') is True:
             detail = 'Listener on :18441 · Direct ownership unverified'
         elif gw:
-            if model is not None:
+            if gw.get('admission_state')=='aborted' and model is None:
+                headline = 'Aborted · new work blocked'
+                detail = 'Wait for handler release' if gw.get('busy') else 'S stop stack before restarting'
+            elif model is not None:
                 detail = 'Shared gateway verified · model readiness unverified'
             else:
                 headline, detail = 'No verified model', 'Shared gateway online · no ready resident reported'
@@ -649,7 +764,7 @@ class RelayDeck:
             engine = 'PolyStrata' if POLY_BACKEND in actual else 'llama.cpp'
             routes.append(Text(f"{engine} process · {metric.get('state','unknown')} · "
                                f"{count(metric.get('generated_tokens_total'))} tokens total", style='dim'))
-        terse = compact and width < 50
+        terse = compact and width < 68
         banner = render_served_models(observed.models, headline=observed.headline, detail=observed.detail,
                                       gpu_hint=self._gpu_hint(now) if not observed.models else None,
                                       warning=observed.warning, terse=terse)
@@ -705,6 +820,28 @@ class RelayDeck:
         elif classic_contexts(selection['preset_id'], self.presets[selection['preset_id']]):
             selected.append(f" · {cfg['context_positions']:,} ctx", style='dim')
         return selected
+
+    def _shared_keys(self):
+        return self.selection['requested_configuration']['backend_kind'] in ('llama.cpp',POLY_BACKEND)
+
+    def _title(self,width,now):
+        label = 'WATSON  /  RELAY DECK' + (' · PERSONAL' if self.personal else '')
+        if not self._shared_keys():
+            return Text(label,style='bold bright_cyan')
+        # Notices replace the footer and small terminals truncate its tail.
+        # Keep the two operator keys in one persistent row in both modes.
+        if width < 68:
+            label = 'PERSONAL' if self.personal else 'WATSON'
+        title = Text(label,style='bold bright_cyan',no_wrap=True,overflow='ellipsis')
+        current = fresh(self.poll_started,now)
+        gw = self._gateway() if current else {}
+        abort = last_resort_target(self.status,'abort') if gw else None
+        stop = _stop_target(self.status) if gw else None
+        idle = gw.get('busy') is False
+        title.append('  A abort' + ('' if abort else ' (idle)' if idle else ' —'),style='bold yellow' if abort else 'dim')
+        title.append('  S stop stack' if stop else '  S stop (busy)' if gw.get('busy') is True else '  S stop —',
+                     style='bold white' if stop else 'dim')
+        return title
 
     def _actions(self, serving, *, compact=False, now=None):
         backend = self.selection['requested_configuration']['backend_kind']
@@ -809,7 +946,7 @@ class RelayDeck:
                                      f"{src['fresh_input']:,} fresh / {src['actual_input']:,} input · {src['actual_output']:,} / {src['requested_output']:,} output · "
                                      f"decode {decode} · TTFT {ttft} · minima {src['min_ram_mib']:.0f}/{src['min_vram_mib']:.0f} MiB RAM/VRAM"))
             extra.append(heading('MEASURED HISTORY · not current admission', Group(*(evidence or [Text('No native text receipts for this configuration.')]))))
-        title = Text('WATSON  /  RELAY DECK' + (' · PERSONAL' if self.personal else ''), style='bold bright_cyan')
+        title = self._title(width,now)
         serving = self._serving(now)
         compact = height is not None and (height < 42 or width < 78) and not extra
         path = self._path(now, width, compact=compact, serving=serving)
@@ -1089,6 +1226,35 @@ def show(deck, lifecycle, console, snapshot=False):
                 finally:
                     live.start()
                 dirty = True
+            if confirmed == 'review-stack-stop':
+                confirmed = None
+                live.stop()
+                try:
+                    target = _stop_target(deck.status)
+                    source = _review_stop(lifecycle,target)
+                    label = f'{source.model} ({source.context:,})' if source.model else 'empty gateway'
+                    with keys.cooked():
+                        approved = input(f'Stop Watson stack: {label} · generation {source.generation}.\n'
+                                         'Closes the model and gateway for all clients. No restart.\n'
+                                         'Type STOP to confirm (Enter cancels): ') == 'STOP'
+                    if approved:
+                        def stop_action(target=target,source=source):
+                            try:
+                                compact_results.put(_stop_stack(lifecycle,target,source))
+                            except Exception:
+                                compact_results.put('Stop not verified. Check status. No force or automatic retry.')
+                        compact_worker = threading.Thread(target=stop_action,daemon=False)
+                        compact_worker.start()
+                        deck.notice = 'Checking idle stack before shutdown.'
+                    else:
+                        deck.notice = 'Cancelled. No stop sent.'
+                except (KeyboardInterrupt,EOFError):
+                    deck.notice = 'Cancelled. No stop sent.'
+                except Exception:
+                    deck.notice = 'Busy or unverified. No stop sent.'
+                finally:
+                    live.start()
+                dirty = True
             if confirmed and confirmed.startswith('last-resort-'):
                 from .civilian_last_resort_ui import review
                 action = confirmed.removeprefix('last-resort-')
@@ -1116,7 +1282,7 @@ def show(deck, lifecycle, console, snapshot=False):
                                     compact_results.put(dispatch_last_resort(lifecycle,target))
                                 except Exception:
                                     compact_results.put('Override not verified. Check owner status before any manual retry.')
-                            compact_worker = threading.Thread(target=override_action,daemon=True)
+                            compact_worker = threading.Thread(target=override_action,daemon=False)
                             compact_worker.start()
                             deck.notice = 'Last-resort operation pending; no closure verified yet.'
                     except Exception:
