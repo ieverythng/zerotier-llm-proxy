@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .registry import StackError, atomic_json, load_registry, normalize_context, resource_limits, validate_model
 from . import inkling_wide_guard as wide
+from . import poly_profile as poly
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -320,6 +321,8 @@ def terminate_owned(record: dict):
 
 def server_arguments(model: dict, context: int, port: int) -> list[str]:
     """Pure, explicit command planning: no credentials in the argument list."""
+    if model.get('backend_kind') == poly.KIND or model.get('id') == poly.MODEL:
+        raise StackError('PolyStrata cannot use the llama.cpp launcher.', 403)
     args = [model["engine"], "-m", model["path"], "-a", model["id"], "--host", "127.0.0.1", "--port", str(port), "-c", str(context), "-b", str(model["batch_size"]), "-ub", str(model["ubatch_size"]), "-fa", model.get("flash_attention", "on"), "-ctk", model["kv_cache"], "-ctv", model["kv_cache"], "--jinja", "-np", "1", "-cram", "0", "-lm", model.get("load_mode", "dio"), "--metrics"]
     if model["gpu_layers"] == "auto":
         args += ["--fit", "on", "--fit-target", str(model["fit_target_mib"])]
@@ -368,6 +371,8 @@ class ModelRuntime:
         self.admission_state = "open"
         self.override_request = None
         self.supervisor_generation = os.environ.get("LOCAL_STACK_GENERATION")
+        if self.registry_path == poly.ROOT / 'config/models.json':
+            poly.register(self.base_registry, self.state_dir, self.supervisor_generation)
         self._resource_sample_lock = threading.Lock()
         self.overrides = self._read_state("overrides.json", {"models": {}, "registered": []})
         self._validate_overrides()
@@ -376,6 +381,8 @@ class ModelRuntime:
             if self.identify(marker["pid"]) == marker["identity"]:
                 # Only adopt a prior launch when its planned profile still matches the current trusted executable.
                 model = self.find_model(marker.get("model"))
+                if model.get('backend_kind') == poly.KIND:
+                    raise StackError('Cannot adopt a PolyStrata worker without its original owner.',503)
                 if marker["identity"]["executable"] == os.path.normcase(str(Path(model["engine"]).resolve())):
                     if wide.guarded(marker.get("model"), marker.get("context")):
                         raise StackError("A widened Inkling worker cannot be adopted without its original live guard.", 503)
@@ -389,7 +396,8 @@ class ModelRuntime:
             raise StackError(f"Invalid runtime state file {name}; inspect it before continuing.", 503) from exc
 
     def _trusted_engines(self):
-        return {os.path.normcase(str(Path(model["engine"]).resolve())) for model in self.base_registry["models"]}
+        return {os.path.normcase(str(Path(model["engine"]).resolve())) for model in self.base_registry["models"]
+                if model.get('backend_kind') != poly.KIND}
 
     def _validate_overrides(self):
         if not isinstance(self.overrides, dict) or not isinstance(self.overrides.get("models"), dict) or not isinstance(self.overrides.get("registered"), list):
@@ -535,6 +543,8 @@ class ModelRuntime:
         self.acquire("configure")
         try:
             model = self.find_model(model_id)
+            if model.get('backend_kind') == poly.KIND:
+                raise StackError('The supervised PolyStrata context is fixed.')
             context = self._context(model, context)
             with self.state_lock:
                 candidate = deepcopy(self.overrides)
@@ -595,6 +605,9 @@ class ModelRuntime:
             return connection.connect_ex(("127.0.0.1", self.backend_port)) == 0
 
     def _check_health(self, model, context):
+        native = model.get('backend_kind') == poly.KIND
+        if native:
+            self._verify_native_owner()
         key = os.environ.get("LLAMA_CPP_API_KEY")
         if not key:
             raise StackError("LLAMA_CPP_API_KEY is required for authenticated model health checks.", 503)
@@ -604,9 +617,26 @@ class ModelRuntime:
         entries = [entry for entry in payload.get("data", []) if entry.get("id") == model["id"]]
         if len(entries) != 1 or entries[0].get("meta", {}).get("n_ctx") != context:
             raise StackError("Model alias or allocated context does not match the requested profile.", 503)
+        if native:
+            meta = entries[0]['meta']
+            if (meta.get('backend') != poly.KIND or meta.get('generation') != self.supervisor_generation
+                    or meta.get('weight') != poly.PINS[poly.WEIGHT] or meta.get('pid') != self.child.pid
+                    or type(meta.get('worker_pid')) is not int or meta['worker_pid'] <= 0):
+                raise StackError('PolyStrata health attestation failed.',503)
+            self._verify_native_owner()
+
+    def _verify_native_owner(self):
+        record,child = self.record,self.child
+        if (not record or not child or child.poll() is not None or not self.supervisor_generation
+                or child.pid != record['pid'] or self.identify(child.pid)!=record['identity']
+                or listener_process(self.backend_port)!={'pid':child.pid,'identity':record['identity']}):
+            raise StackError('PolyStrata backend owner is unverified.',503)
 
     def _backend_idle(self):
         """Do not unload while a cancelled/proxied request still computes downstream."""
+        native = (getattr(self, 'record', None) or {}).get('model') == poly.MODEL
+        if native:
+            self._verify_native_owner()
         key = os.environ.get("LLAMA_CPP_API_KEY")
         if not key:
             raise StackError("Backend authentication is required before a safe switch.", 503)
@@ -614,7 +644,10 @@ class ModelRuntime:
         try:
             with HTTP.open(request, timeout=3) as response:
                 text = response.read(1024 * 1024).decode("utf-8")
-            samples = re.findall(r"^llamacpp:requests_processing(?:\{[^\n]*\})?\s+([0-9.]+)\s*$", text, re.MULTILINE)
+            prefix = 'polystrata' if native else 'llamacpp'
+            samples = re.findall('^'+prefix+r":requests_processing(?:\{[^\n]*\})?\s+([0-9.]+)\s*$", text, re.MULTILINE)
+            if native and samples not in (['0'], ['1']):
+                raise StackError('Malformed PolyStrata work counters.',503)
             if not samples:
                 raise StackError("Backend active-request metric is unavailable; refusing an unsafe switch.", 503)
             if any(float(value) > 0 for value in samples):
@@ -691,7 +724,11 @@ class ModelRuntime:
         environment = os.environ.copy()
         environment["LLAMA_API_KEY"] = backend_key
         environment.pop("LOCAL_STACK_STOP_KEY", None)
-        arguments = server_arguments(launch_model, context, self.backend_port)
+        native = model.get('backend_kind') == poly.KIND
+        if native:
+            arguments, environment = poly.launch_args(model,context,self.backend_port,self.supervisor_generation)
+        else:
+            arguments = server_arguments(launch_model, context, self.backend_port)
         stem = model['id']
         if wide_start:
             import uuid
@@ -753,7 +790,7 @@ class ModelRuntime:
                     if low_resource_samples >= 2:
                         raise StackError("Resource reserve stayed below the safe floor during model loading; the new owned process was stopped.", 503)
                 try:
-                    if guard is not None and listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
+                    if (guard is not None or native) and listener_process(self.backend_port) != {'pid':child.pid,'identity':identity}:
                         self.sleep(.25)
                         continue
                     self._check_health(model, context)
@@ -805,6 +842,9 @@ class ModelRuntime:
                 and (self.wide_guard is None or self.identify(current['pid']) != current['identity'])):
             raise StackError('Previous widened Inkling owner lost; unload explicitly before retry.',503)
         # Validate files before releasing the old resident model.
+        if model.get('backend_kind') == poly.KIND:
+            poly.launch_args(model, context, self.backend_port, self.supervisor_generation)
+            poly.fingerprint()
         for field in ("engine", "path", "mmproj"):
             if model.get(field) and not Path(model[field]).is_file():
                 raise StackError(f"Configured {field} file is missing; current model was preserved.", 503)

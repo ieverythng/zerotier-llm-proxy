@@ -58,6 +58,8 @@ def resource_limits(resources: dict, model: dict | None = None, *, startup: bool
 def validate_model(model: dict, *, trusted_engines: set[str] | None = None, trusted_registry: bool = False) -> dict:
     if not isinstance(model, dict):
         raise StackError("A model must be an object.")
+    if model.get('id') == 'inkling2-unbound-fast':
+        raise StackError('This alias is reserved for the supervised PolyStrata worker.',403)
     unknown = set(model) - ALLOWED_KEYS
     if unknown:
         raise StackError("Unsupported model fields: " + ", ".join(sorted(unknown)))

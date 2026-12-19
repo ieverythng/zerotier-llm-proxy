@@ -142,13 +142,14 @@ def unknown_backend():
 
 
 _METRICS = {"llamacpp:requests_processing": "processing", "llamacpp:prompt_tokens_total": "prompt_tokens_total", "llamacpp:tokens_predicted_total": "generated_tokens_total"}
+_METRICS.update({k.replace('llamacpp:', 'polystrata:'):v for k,v in _METRICS.items()})
 
 
 def parse_backend_metrics(text):
     """Allowlist finite unlabeled scalar samples, never export raw Prometheus text."""
     result = {}
     for line in text.splitlines():
-        match = re.fullmatch(r"(llamacpp:[a-z_]+)\s+([+\-0-9.eE]+)(?:\s+[0-9]+)?\s*", line)
+        match = re.fullmatch(r"((?:llamacpp|polystrata):[a-z_]+)\s+([+\-0-9.eE]+)(?:\s+[0-9]+)?\s*", line)
         if match and match[1] in _METRICS:
             value = float(match[2])
             if math.isfinite(value) and value >= 0:
