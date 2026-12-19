@@ -93,6 +93,26 @@ class PolyDeckTests(unittest.TestCase):
         self.deck.catalog_path=ROOT/'alternate.json'
         self.assertIsNone(self.deck.key('enter',self.now))
 
+    def test_managed_route_and_counters_require_a_matching_fresh_generation(self):
+        state = owner(ready=True)
+        flow = {'generation':GEN,'route':'headroom_litellm','observed_at':self.now.isoformat(),
+                'nodes':{'gateway':{'state':'idle','source':'observed'}},
+                'backend':{'epoch':'current','source':'authenticated_metrics','stale':False,
+                           'observed_at':self.now.isoformat(),'state':'idle','generated_tokens_total':53}}
+        state['gateway_status']['request_flow'] = flow
+        def display():
+            self.deck.observe(state,self.now)
+            stream=StringIO(); Console(file=stream, width=120, color_system=None).print(self.deck._path(self.now,120))
+            return stream.getvalue()
+        text=display()
+        self.assertIn('[Gateway] → [Headroom] → [LiteLLM] → [PolyStrata]', text)
+        self.assertIn('PolyStrata process · idle · 53 tokens total',text)
+        self.assertNotIn('llama.cpp',text)
+        flow['generation']='c'*48
+        text=display()
+        self.assertNotIn('[Headroom]',text)
+        self.assertNotIn('tokens total',text)
+
     def test_real_model_label_only_for_fresh_exact_verified_resident(self):
         self.deck.observe(owner(ready=True,busy=True),self.now)
         serving=self.deck._serving(self.now)

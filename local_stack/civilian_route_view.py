@@ -161,7 +161,20 @@ def render_route_view(
     hot, recent = set(), False
     intent = selected_backend if actual is None and preview_hops else None
     if actual == POLY_BACKEND:
-        hops, status = (_GATEWAY, 'PolyStrata'), 'Verified resident · backend activity unobserved'
+        # A verified resident does not prove a direct hop. Only paint the
+        # configured intermediate route with fresh matching owner evidence.
+        managed = observed == _SHARED
+        hops = (*_SHARED[:-1], 'PolyStrata') if managed else (_GATEWAY, 'PolyStrata')
+        status = 'Verified resident · intermediate route unverified'
+        nodes = shared_flow.get('nodes') if isinstance(shared_flow, dict) else None
+        gateway = nodes.get('gateway') if isinstance(nodes, dict) else None
+        if managed:
+            status = 'Managed route · activity unobserved'
+            if isinstance(gateway, dict) and gateway.get('source') == 'observed':
+                if gateway.get('state') == 'active':
+                    hot, status = {_GATEWAY}, 'Active · gateway request observed'
+                elif gateway.get('state') == 'idle':
+                    status = 'Idle · gateway'
     elif intent == POLY_BACKEND or actual == 'shared-gateway':
         hops = (_GATEWAY,) if actual == 'shared-gateway' else ()
         status = 'Shared gateway · no verified native route' if hops else 'PolyStrata · offline / unverified'

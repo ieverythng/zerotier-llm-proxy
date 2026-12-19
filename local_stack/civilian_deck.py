@@ -576,8 +576,9 @@ class RelayDeck:
                                    activity_phase=int(now.timestamp()*4), preview_hops=False)
                   for i, backend in enumerate(actual)]
         metric = _verified_backend_metric(flow, now)
-        if metric and 'llama.cpp' in actual and not compact:
-            routes.append(Text(f"llama.cpp process · {metric.get('state','unknown')} · "
+        if metric and ('llama.cpp' in actual or POLY_BACKEND in actual) and not compact:
+            engine = 'PolyStrata' if POLY_BACKEND in actual else 'llama.cpp'
+            routes.append(Text(f"{engine} process · {metric.get('state','unknown')} · "
                                f"{count(metric.get('generated_tokens_total'))} tokens total", style='dim'))
         terse = compact and width < 50
         banner = render_served_models(observed.models, headline=observed.headline, detail=observed.detail,
