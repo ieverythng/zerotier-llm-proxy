@@ -19,6 +19,13 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / '.runtime' / 'local-stack'
 DEPS = ROOT / '.runtime' / 'local-model-deps'
+LEGACY_PROXY_RUNTIME_PAIR = ('1.110.2', '0.45.0')  # LiteLLM, Headroom
+CANDIDATE_PROXY_RUNTIME_PAIR = ('1.114.2', '0.46.0')
+# Promote only after the staged pair passes offline CLI and local routing checks.
+# Roll back by restoring this assignment and restarting the owned stack normally.
+PROXY_RUNTIME_PAIR = LEGACY_PROXY_RUNTIME_PAIR
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         raise RuntimeError('Authenticated local service redirects are disabled.')
@@ -222,6 +229,15 @@ class SupervisorLock:
         self.file.close()
 
 
+def _candidate_entrypoint(entrypoint, *pins):
+    # Executed by the selected venv before importing either proxy. Folder names
+    # are not sufficient evidence of which distributions were installed there.
+    guards = '\n'.join(f'if version({name!r}) != {pin!r}:\n'
+                       f'    raise SystemExit({("Unexpected staged " + name + " version.")!r})'
+                       for name, pin in pins)
+    return 'from importlib.metadata import version\n' + guards + '\n' + entrypoint
+
+
 def service_commands(direct=False, registry_path=None):
     tui_python = DEPS / 'tui-rich15.0.0' / 'Scripts' / 'python.exe'
     gateway = [str(tui_python), '-B', '-m', 'local_stack', 'serve', '--registry', str(registry_path or ROOT / 'config' / 'models.json'), '--state-dir', str(STATE),
@@ -229,11 +245,21 @@ def service_commands(direct=False, registry_path=None):
                'http://127.0.0.1:18081/v1' if direct else 'http://127.0.0.1:18083/v1']
     if direct:
         return [('gateway', gateway, 'http://127.0.0.1:4141/health', None)]
-    litellm = [str(DEPS / 'litellm1.110.2' / 'Scripts' / 'python.exe'), '-B', '-c',
-               'from litellm_cli.main import proxy_server; proxy_server()', '--config',
+    pair = PROXY_RUNTIME_PAIR
+    if pair not in (LEGACY_PROXY_RUNTIME_PAIR, CANDIDATE_PROXY_RUNTIME_PAIR):
+        raise RuntimeError('Unsupported local proxy runtime pair; select one reviewed pair.')
+    litellm_version, headroom_version = pair
+    litellm_entry = 'from litellm_cli.main import proxy_server; proxy_server()'
+    headroom_entry = 'from headroom.cli.main import main; main()'
+    if pair == CANDIDATE_PROXY_RUNTIME_PAIR:
+        litellm_entry = _candidate_entrypoint(litellm_entry, ('litellm', litellm_version))
+        headroom_entry = _candidate_entrypoint(headroom_entry, ('headroom-ai', headroom_version),
+                                               ('litellm', litellm_version))
+    litellm = [str(DEPS / ('litellm' + litellm_version) / 'Scripts' / 'python.exe'), '-B', '-c',
+               litellm_entry, '--config',
                str(ROOT / 'config' / 'server' / 'local-model-litellm.yaml'), '--host', '127.0.0.1', '--port', '18082']
-    headroom = [str(DEPS / 'headroom0.45.0' / 'Scripts' / 'python.exe'), '-B', '-c',
-                'from headroom.cli.main import main; main()', 'proxy', '--host', '127.0.0.1', '--port', '18083',
+    headroom = [str(DEPS / ('headroom' + headroom_version) / 'Scripts' / 'python.exe'), '-B', '-c',
+                headroom_entry, 'proxy', '--host', '127.0.0.1', '--port', '18083',
                 '--mode', 'token', '--no-cache', '--stateless', '--no-subscription-tracking', '--no-telemetry',
                 '--no-memory-tools', '--no-memory-context', '--no-learn', '--disable-kompress',
                 '--disable-kompress-fallback', '--no-code-aware', '--retry-max-attempts', '1',

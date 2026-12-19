@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('local_model_supervisor', ROOT / 'scripts/windows/local_model_supervisor.py')
@@ -118,6 +119,57 @@ class SupervisorTests(unittest.TestCase):
         self.assertIn('http://127.0.0.1:18083/v1', commands[2][1])
         self.assertIn('18081', commands[2][1])
         self.assertTrue(all('local-model-deps' in entry[1][0] for entry in commands))
+
+    def test_candidate_uses_the_two_exact_staged_interpreters_only(self):
+        before = supervisor.service_commands()
+        with patch.object(supervisor, 'PROXY_RUNTIME_PAIR', ('1.110.2', '0.45.0')):
+            legacy = supervisor.service_commands()
+        self.assertEqual(legacy[0][1][0], str(supervisor.DEPS / 'litellm1.110.2/Scripts/python.exe'))
+        self.assertEqual(legacy[1][1][0], str(supervisor.DEPS / 'headroom0.45.0/Scripts/python.exe'))
+        with patch.object(supervisor, 'PROXY_RUNTIME_PAIR', ('1.114.2', '0.46.0')):
+            candidate = supervisor.service_commands()
+        for old, new, relpath in zip(legacy, candidate, (
+                'litellm1.114.2/Scripts/python.exe', 'headroom0.46.0/Scripts/python.exe')):
+            self.assertEqual(new[1][0], str(supervisor.DEPS / relpath))
+            self.assertEqual(new[1][1:3], ['-B', '-c'])
+            self.assertEqual(new[1][4:], old[1][4:])
+            self.assertEqual((new[0], new[2:]), (old[0], old[2:]))
+        self.assertEqual(candidate[2], legacy[2])
+        self.assertEqual(supervisor.service_commands(), before)
+
+    def test_unreviewed_mixed_pair_refused_but_direct_mode_works(self):
+        with patch.object(supervisor, 'PROXY_RUNTIME_PAIR', ('1.114.2', '0.45.0')):
+            with self.assertRaisesRegex(RuntimeError, 'Unsupported local proxy runtime pair'):
+                supervisor.service_commands()
+            self.assertEqual([entry[0] for entry in supervisor.service_commands(True)], ['gateway'])
+
+    def test_candidate_checks_metadata_before_importing_clis(self):
+        with patch.object(supervisor, 'PROXY_RUNTIME_PAIR', ('1.114.2', '0.46.0')):
+            commands = supervisor.service_commands()
+        tests = (
+            (commands[0], 'litellm_cli.main', 'proxy_server', {'litellm': '1.114.2'}),
+            (commands[1], 'headroom.cli.main', 'main', {'headroom-ai': '0.46.0', 'litellm': '1.114.2'}),
+        )
+        for (_, cmd, _, _), import_name, attr, versions in tests:
+            def execute(installed):
+                def import_module(module, *_args, **_kwargs):
+                    if module == 'importlib.metadata':
+                        return SimpleNamespace(version=installed.__getitem__)
+                    self.assertEqual(module, import_name)
+                    import_cli()
+                    return SimpleNamespace(**{attr: start_cli})
+                exec(cmd[3], {'__builtins__': {'__import__': import_module, 'SystemExit': SystemExit}})
+
+            for package in versions:
+                with self.subTest(package=package, cli=import_name):
+                    import_cli, start_cli = Mock(), Mock()
+                    with self.assertRaisesRegex(SystemExit, 'Unexpected staged ' + package + ' version'):
+                        execute({**versions, package: '0.0.0'})
+                    import_cli.assert_not_called()
+                    start_cli.assert_not_called()
+            execute(versions)
+            import_cli.assert_called_once_with()
+            start_cli.assert_called_once_with()
 
     def test_isolated_proxy_commands_set_twenty_minute_read_timeouts(self):
         commands = {name: argv for name, argv, _, _ in supervisor.service_commands()}
