@@ -13,6 +13,21 @@ ENGINE = "0.2.2-rc.5"
 CANDIDATE = Path(os.environ.get("DSH_COMPACTION_CANDIDATE", str(BUNDLE.with_name("watson-inkling-compaction-8192"))))
 HAS_DSH = bool(os.environ.get("DSH_NODE_EXECUTABLE") and os.environ.get("DSH_INSTALL_DIR"))
 
+# These preset snapshots and installed hooks deliberately target different releases.
+# Never run a legacy full-preset override against another Desktop version.
+def require_installed(test, version):
+    probe = subprocess.run(
+        [os.environ['DSH_NODE_EXECUTABLE'], '-e',
+         "const r=require('module').createRequire(require('path').join(process.env.DSH_INSTALL_DIR,'package.json'));"
+         "process.stdout.write(r('@deepseek-ai/dsh/package.json').version)"],
+        env={**os.environ, 'ELECTRON_RUN_AS_NODE': '1'},
+        capture_output=True, encoding='utf-8', timeout=15, check=True,
+    )
+    actual = probe.stdout.strip()
+    test.assertRegex(actual, r'^\d+\.\d+\.\d+(?:-[\w.-]+)?$')
+    if actual != version:
+        test.skipTest(f'installed Desktop {actual}; requires {version}')
+
 # Resolve the packages from the actual installed DSH, not global Node modules.
 VALIDATE_DSH = r"""
 const assert = require('node:assert/strict');
@@ -203,6 +218,7 @@ class CompactionBundleTests(unittest.TestCase):
         self.assertTrue((BUNDLE / "README.md").is_file())
 
     def validate_dsh(self, *args):
+        require_installed(self, ENGINE)
         process = subprocess.run(
             [os.environ["DSH_NODE_EXECUTABLE"], "-e", VALIDATE_DSH, "--", str(BUNDLE), *map(str, args)],
             env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
@@ -210,6 +226,17 @@ class CompactionBundleTests(unittest.TestCase):
         )
         self.assertEqual(process.returncode, 0, process.stderr)
         return json.loads(process.stdout)
+
+    @unittest.skipUnless(HAS_DSH, 'requires the installed DSH Desktop runtime')
+    def test_installed_rc4_summarizer_with_scoped_stream_budget(self):
+        require_installed(self, '0.3.0-rc.4')
+        process = subprocess.run(
+            [os.environ['DSH_NODE_EXECUTABLE'], str(Path(__file__).with_name('rc4_summary_fixture.cjs'))],
+            env={**os.environ, 'ELECTRON_RUN_AS_NODE': '1'},
+            capture_output=True, encoding='utf-8', timeout=20,
+        )
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(json.loads(process.stdout), [8192, 8192, 65536, 65536])
 
     @unittest.skipUnless(HAS_DSH, "requires the installed DSH Desktop runtime")
     def test_installed_resolver_and_shipped_declaration(self):
