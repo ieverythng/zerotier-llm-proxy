@@ -159,7 +159,8 @@ class OperatorKeys(unittest.TestCase):
 
     def test_enter_on_classic_uses_selected_context_and_decline_never_dispatches(self):
         self.deck.observe(self.shared, datetime.now(timezone.utc))
-        self.deck.key('c')
+        for key in ('c',*'200192','enter'):
+            self.deck.key(key)
         proposal = SimpleNamespace(describe=lambda: 'Inkling Classic · 150,016 → Inkling Classic · 200,192', already_serving=False)
         observe = Mock(return_value=proposal)
         execute = Mock()

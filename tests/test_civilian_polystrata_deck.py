@@ -281,6 +281,9 @@ class PolyDeckTests(unittest.TestCase):
                             self.assertLessEqual(len(rows),height)
                             self.assertIn('A abort' if request else 'A abort (idle)',rows[0])
                             self.assertIn('S stop (busy)' if request else 'S stop stack',rows[0])
+                            for label in ('←→ profile','↑↓ preset','C context','Enter review','G graphs','L live','Q detach','? keys'):
+                                self.assertIn(label,buf.getvalue())
+                            self.assertIn('Selected model',buf.getvalue())
                         if request:
                             self.assertEqual(deck.key('a',self.now),'last-resort-abort')
                             self.assertEqual(deck.key('x',self.now),'last-resort-abort')
@@ -290,6 +293,17 @@ class PolyDeckTests(unittest.TestCase):
                             self.assertEqual(deck.key('s',self.now),'review-stack-stop')
                         if source==READY:
                             self.assertIsNone(deck.key('f',self.now))
+
+    def test_help_and_context_edit_consume_keys_without_control_dispatch(self):
+        life=fake_life(controlled(),READY);answer=Mock()
+        self.terminal(iter(['?','s','a','enter','escape','c','q']),answer,life)
+        self.assertIn('fixed',self.deck.notice.lower())
+        self.assertEqual(self.deck.selection['preset_id'],POLY_MODEL)
+        self.deck=RelayDeck(self.catalog,'inkling-v31')
+        self.terminal(iter(['c','1','2','s','escape','c',*'131073','\b','2','enter','q']),answer,life)
+        self.assertEqual(self.deck.selection['requested_configuration']['context_positions'],131072)
+        answer.assert_not_called();life.client.load_fresh.assert_not_called();life.client.inkling_transition.assert_not_called()
+        life.client.stop_stack.assert_not_called();life.start_fresh.assert_not_called()
 
     def test_stack_controls_refuse_conflicts_stale_polls_and_unbound_faked_requests(self):
         for request,key in ((None,'s'),('req-9','a')):

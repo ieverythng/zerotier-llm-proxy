@@ -16,6 +16,12 @@
 
 **Regular or Personal?** Use the regular command for monitoring and switching. Add `-Personal` to use your private catalog revisions. `P` opens a draft; typing `SAVE` publishes it locally. You can change allowed defaults, priorities and thresholds or create supported context/output variants. Selecting a preset or previewing a context does not save that draft. Unbound stays an explicit, fixed, nondefault choice. Both views use the same gateway. Reopen an older terminal after updating the Deck.
 
+**Keys and context.** The bottom legend stays visible under notices. Press `?` for the full key guide; `?` or Esc returns. On a stock editable model press `C`, type the total positions (for example `131072` or `131,072` on V3.1), then Enter to preview. Esc cancels. Enter again reviews a separate managed load or switch; check the model and size before approving. Editing does not start a model, save a Personal preset or change DSH limits.
+
+- **Unbound Fast** is fixed at 150,016. Press ↓ in Watson to highlight **Classic**, then `C` to edit its preview. A live Unbound → Classic switch still requires 150,016; review a wider Classic allocation separately after switching.
+- **Classic:** 150,016, 175,104 or 200,192. The wider allocations require the existing guarded runtime and enough memory.
+- **Inkling V3.1:** 100,096–150,016 inclusive, in multiples of 256. Values are not silently rounded. These are allowed allocations, not a guarantee of available memory or tested prompt length.
+
 **Stop or abort.** In either Deck, highlight Unbound or Classic in the main view (`G` returns from graphs). The top row shows availability. The confirmation identifies the **actual** shared stack or request, not the highlighted preset. Enter without typing cancels.
 
 - **S → `STOP`** closes the verified idle model and gateway for all clients. The terminal stays open. Busy stops are refused, never queued or forced. `Q` just detaches.

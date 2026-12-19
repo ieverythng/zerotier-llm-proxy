@@ -194,15 +194,17 @@ class RelayDeckScreen(unittest.TestCase):
             self.assertEqual((self.deck.selection['profile_id'],self.deck.selection['preset_id']),(profile,preset))
         self.assertEqual(self.deck.selection['preset_id'], 'inkling-classic-150k')
 
-    def test_classic_context_toggle_is_preview_only_and_live_jump_matches_wide_context(self):
+    def test_classic_context_editor_is_preview_only_and_live_jump_matches_wide_context(self):
         self.deck = RelayDeck(read_json(CATALOG))
         self.status['gateway_status'].update(active_model='inkling2-mini-long',context=200192)
         self.deck.observe(self.status,self.now)
         default = self.deck.selection['configuration_id']
-        self.assertIsNone(self.deck.key('c',self.now))
+        for key in ('c',*'200,192','enter'):
+            self.assertIsNone(self.deck.key(key,self.now))
         self.assertEqual(self.deck.selection['requested_configuration']['context_positions'],200192)
         self.assertNotEqual(self.deck.selection['configuration_id'],default)
-        self.assertIsNone(self.deck.key('c',self.now))
+        for key in ('c',*'150016','enter'):
+            self.assertIsNone(self.deck.key(key,self.now))
         self.assertEqual(self.deck.selection['configuration_id'],default)
         self.assertIsNone(self.deck.key('l',self.now))
         self.assertEqual(self.deck.selection['preset_id'],'inkling-classic-150k')
@@ -213,3 +215,18 @@ class RelayDeckScreen(unittest.TestCase):
         self.deck.key('c',self.now)
         self.assertEqual(self.deck.selection['requested_configuration']['context_positions'],195584)
         self.assertIn('No alternate context',self.deck.notice)
+
+    def test_context_input_rejects_inexact_values_and_preserves_accepted_preview(self):
+        for profile,value,bad in [('inkling-classic','175104','175105'),('inkling-v31','131072','131071')]:
+            self.deck=RelayDeck(read_json(CATALOG),profile)
+            for key in ('c',*value,'enter'):
+                self.assertIsNone(self.deck.key(key,self.now))
+            saved=self.deck.selection
+            self.assertEqual(saved['requested_configuration']['context_positions'],int(value))
+            for raw in ('',bad,'1500000','100','12,34','0','100001'):
+                for key in ('c',*raw,'enter'):
+                    self.assertIsNone(self.deck.key(key,self.now))
+                self.assertEqual(self.deck.selection,saved)
+            self.deck.key('c',self.now)
+            self.assertIn('context',self.screen(width=40,height=16).lower())
+            self.deck.key('escape',self.now);self.assertEqual(self.deck.selection,saved)

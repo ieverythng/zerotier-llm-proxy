@@ -30,7 +30,9 @@ class OperatorProfiles(unittest.TestCase):
         wide = self.select(context=200192)
         self.assertEqual(wide['preset_id'], classic['preset_id'])
         self.assertNotEqual(wide['configuration_id'], classic['configuration_id'])
-        for profile, context in (('watson',175104),('inkling-v31',200192),('watson',True)):
+        for profile,context in (('watson',175104),('inkling-v31',131072)):
+            self.assertEqual(self.select(profile,context=context)['requested_configuration']['context_positions'],context)
+        for profile, context in (('watson',175105),('inkling-v31',200192),('inkling-v31',131073),('watson',True)):
             with self.assertRaises(ValueError): self.select(profile,context=context)
 
     def test_named_preset_can_be_shared_without_sharing_preferences(self):

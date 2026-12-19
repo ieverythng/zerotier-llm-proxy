@@ -20,7 +20,7 @@ from .civilian_admission import compact_session, require_memory, require_stopped
 from .civilian_profiles import (BALANCED_MODEL, BALANCED_PROFILE, CATALOG, CLASSIC_PRESET, COMPACT_BACKEND,
                                 COMPACT_INPUT, COMPACT_MODEL, COMPACT_OUTPUT, COMPACT_TOTAL,
                                 POLY_BACKEND, POLY_CONTEXT, POLY_MODEL, POLY_OUTPUT, POLY_PROFILE, POLY_TITLE,
-                                classic_contexts, configuration, deck_catalog, digest, managed_compact_catalog, preview, read_catalog)
+                                editable_contexts, configuration, deck_catalog, digest, managed_compact_catalog, preview, read_catalog)
 from .civilian_monitor import ruled_trace
 from .resource_history import COLORS, ResourceHistory, utc_timestamp
 
@@ -363,6 +363,8 @@ class RelayDeck:
         self.graph_focus = False
         self.graph_metric = None
         self.graph_mode = 'smooth'
+        self.show_keys = False
+        self.context_input = None
         self.pending = None
         self.notice = ''
         self.system_sample = None
@@ -391,8 +393,43 @@ class RelayDeck:
                 and self.selection['requested_configuration'] == configuration(stock)
                 and 'require' not in self.selection['preferences']['criteria'].values())
 
+    def _contexts(self):
+        pid = self.selection['preset_id']
+        return editable_contexts(pid,self.presets[pid])
+
+    def _edit_context(self,key):
+        if key == 'escape' or (key == 'enter' and not self.context_input):
+            self.context_input = None
+            self.notice = 'Context unchanged.'
+        elif key in ('\b','\x7f','backspace'):
+            self.context_input = self.context_input[:-1]
+        elif key == 'enter':
+            raw, self.context_input = self.context_input, None
+            if not re.fullmatch(r'[1-9][0-9]{5}|[1-9][0-9]{2},[0-9]{3}',raw):
+                self.notice = 'Invalid number. C to edit again.'
+                return
+            value = int(raw.replace(',',''))
+            if value not in self._contexts():
+                self.notice = 'Unsupported size. C shows valid sizes.'
+                return
+            self.selection = preview(self.view_catalog,self.profile['profile_id'],self.selection['preset_id'],
+                                     repository=self.repository,context=value)
+            self.notice = f'{value:,} preview · Enter to review'
+        elif key is not None:
+            # Never silently truncate a mistyped size or reinterpret text as a shortcut.
+            if len(self.context_input)<8:
+                self.context_input += key if key in '0123456789,' else '!'
+
     def key(self, key, now=None):
         now = now or datetime.now(timezone.utc)
+        if self.context_input is not None:
+            self._edit_context(key)
+            return
+        if self.show_keys or key=='?':
+            self.pending = None
+            if key in ('?','escape'):
+                self.show_keys = not self.show_keys
+            return
         if key == 't':
             self.pending = None
             self.graph_mode = 'raw' if self.graph_mode=='smooth' else 'smooth'
@@ -440,17 +477,14 @@ class RelayDeck:
             self._select_live(now)
             return
         if key == 'c':
-            preset_id = self.selection['preset_id']
-            contexts = classic_contexts(preset_id, self.presets[preset_id])
-            if not contexts:
-                self.notice = 'No alternate context for this preset.'
-                return
             self.pending = self.comparison = self.evidence_rows = None
-            current = self.selection['requested_configuration']['context_positions']
-            context = contexts[1] if current == contexts[0] else contexts[0]
-            self.selection = preview(self.view_catalog, self.profile['profile_id'], preset_id,
-                                     repository=self.repository, context=context)
-            self.notice = f'Selected {context:,} context · preview only. Enter reviews the managed switch.'
+            if self._contexts():
+                self.context_input = ''
+                self.notice = ''
+            elif self.selection['preset_id']==POLY_MODEL:
+                self.notice = 'Unbound fixed at 150,016 · ↓ Classic + C'
+            else:
+                self.notice = 'No alternate context for this preset.'
             return
         if self.selection['requested_configuration']['backend_kind'] == POLY_BACKEND and key in ('enter','m','b','w','v','y'):
             self.pending = None
@@ -799,7 +833,8 @@ class RelayDeck:
             ids = [profile['default_preset_id'], *profile['preset_ids']]
             for preset_id in dict.fromkeys(ids):
                 preset = self.presets[preset_id]
-                for context in classic_contexts(preset_id, preset) or (None,):
+                choices = editable_contexts(preset_id,preset)
+                for context in ([m.context for m in live if m.context in choices] if choices else (None,)):
                     cfg = preset if context is None else {**preset, 'context_positions': context}
                     if any(model.matches(cfg) for model in live):
                         self.selection = preview(self.view_catalog, profile['profile_id'], preset_id,
@@ -817,7 +852,7 @@ class RelayDeck:
         selected.append(self.presets[selection['preset_id']]['title'], style='bold cyan')
         if not compact:
             selected.append(f" · {cfg['registered_model_ref']} · {cfg['context_positions']:,} ctx · preview only", style='dim')
-        elif classic_contexts(selection['preset_id'], self.presets[selection['preset_id']]):
+        elif self._contexts():
             selected.append(f" · {cfg['context_positions']:,} ctx", style='dim')
         return selected
 
@@ -847,7 +882,6 @@ class RelayDeck:
         backend = self.selection['requested_configuration']['backend_kind']
         live = serving.models
         ready = any(model.backend == backend for model in live)
-        suffix = '   G graphs   Q detach'
         if self._gateway().get('active_model')==POLY_MODEL and backend in ('llama.cpp',COMPACT_BACKEND):
             selected = ('Enter review SWITCH to Classic' if now and fresh(self.poll_started,now)
                         and self._stock_inkling() and _switchable(_poly_gateway(self.status))
@@ -869,10 +903,7 @@ class RelayDeck:
         elif backend == 'balanced-loopback':
             selected = 'Enter test (no startup)' if ready else 'Offline · start with -BalancedServe outside Deck'
         elif backend == 'llama.cpp':
-            pid = self.selection['preset_id']
             selected = 'Enter review managed switch'
-            if classic_contexts(pid, self.presets[pid]):
-                selected = 'C context   ' + selected
         else:
             selected = 'Enter review console'
             if any(model.backend == 'llama.cpp' and model.activity == 'idle' for model in live):
@@ -881,14 +912,64 @@ class RelayDeck:
             for key, action in (('X','abort'),('F','force-stop')):
                 if last_resort_target(self.status,action):
                     selected = f'{key} review {action}   ' + selected
-        primary = 'L live preset   ' if live else '← → profile   '
-        if compact:
-            return 'G graphs   Q detach   ' + primary + selected
-        secondary = ('   M measure   E history   R rank   D depth trials   H handoff check   A find fit   B try exact'
-                     '   P edit profile   W background   V detached owner' if backend == 'strata-native' else '')
-        if self.personal and backend!='strata-native' and self.profile['profile_id'] != BALANCED_PROFILE:
-            secondary += '   P edit profile'
-        return '← → profile   ↑ ↓ preset   ' + ('L live preset   ' if live else '') + selected + suffix + '   T chart mode' + secondary
+        return selected
+
+    def _legend(self,width):
+        backend = self.selection['requested_configuration']['backend_kind']
+        enter = 'Enter review' if backend!='balanced-loopback' else 'Enter test'
+        first = f'←→ profile ↑↓ preset {enter}'
+        context = 'C context' if self._contexts() else 'C context fixed'
+        second = ('C context' if width<49 else context) + ' L live G graphs Q detach'
+        if width<42:
+            first = '←→ profile ↑↓ preset C context ? keys'
+            second = f'{enter} L live G graphs Q detach'
+        else:
+            first += '  ? keys'
+        if width >= 100:
+            second += '  T mode'
+            if self.personal and self.profile['profile_id']!=BALANCED_PROFILE and width>=112:
+                second += '  P edit'
+        legend = Text(no_wrap=True,overflow='ellipsis')
+        for line in (first,second):
+            if legend.plain:
+                legend.append('   ' if width>=len(first)+len(second)+4 else '\n')
+            for chunk in re.split(r'(←→|↑↓|Enter|\?|\b[A-Z]\b)',line):
+                legend.append(chunk,style='bold bright_cyan' if chunk in ('←→','↑↓','Enter','?','C','L','G','Q','T','P') else 'white')
+        return legend
+
+    def _key_help(self):
+        cfg = self.selection['requested_configuration']
+        lines = ['← →  Change profile', '↑ ↓  Select a preset', 'L    Select the live model and context',
+                 'Enter  Review the selected action', 'G    Host graphs / return', 'T    Switch chart mode']
+        if self._shared_keys():
+            lines += ['A/X  Abort active inference: ABORT', '     Unloads worker; blocks new work.',
+                      'S    Stop idle Watson stack: STOP', '     Closes gateway for all clients.']
+            if self._gateway().get('active_model')!=POLY_MODEL and last_resort_target(self.status,'force-stop'):
+                lines.append('F    Emergency only: FORCE STOP')
+        elif cfg['backend_kind']==COMPACT_BACKEND:
+            lines += ['S    Review Compact drain', 'X/F  Abort / force if verified']
+        elif cfg['backend_kind']=='strata-native':
+            lines += ['A/B  Find fit / try exact', 'M/E  Measure / history', 'R/D  Rank / depth trials',
+                      'H/S  Check handoff / review switch', 'W/V  Background / detached owner']
+        lines.append('C    Type context · Enter previews' if self._contexts() else f"C    Fixed context: {cfg['context_positions']:,}")
+        if self.personal and self.profile['profile_id']!=BALANCED_PROFILE:
+            lines.append('P    Edit Personal profile')
+        return Group(Text('RELAY DECK  /  KEYS',style='bold cyan'),*(Text(line,no_wrap=True) for line in lines),
+                     Text('? / Esc return    Q detach',style='bold bright_cyan'))
+
+    def _context_editor(self):
+        choices = self._contexts()
+        limits = (f'{choices[0]:,}–{choices[-1]:,} · step {choices.step}' if isinstance(choices,range)
+                  else ' / '.join(f'{c:,}' for c in choices))
+        cfg = self.selection['requested_configuration']
+        return Group(Text('RELAY DECK  /  EDIT CONTEXT',style='bold bright_cyan'),
+                     Text(self.presets[self.selection['preset_id']]['title'],style='bold'),
+                     Text(f"Current preview: {cfg['context_positions']:,} total"),
+                     Text(f"Output ceiling: {cfg['output_ceiling']:,}"),
+                     Text('Allowed total positions:',style='dim'),Text(limits,style='bold cyan'),
+                     Text(f'Context > {self.context_input}▏',style='bold yellow'),
+                     Text('Enter preview  Esc cancel  ⌫ erase'),
+                     Text('No load until separate review.',style='dim'))
 
     def _shelf(self, width, live):
         profile = self.profile
@@ -919,6 +1000,10 @@ class RelayDeck:
         return shelf
 
     def render(self, width, now, height=None):
+        if self.show_keys:
+            return self._key_help()
+        if self.context_input is not None:
+            return self._context_editor()
         if self.graph_focus:
             return self._focus_monitor(width, now, height or 32)
         poll_label = self.poll_started.strftime('%H:%M:%S UTC') if self.poll_started else 'awaiting first sample'
@@ -951,8 +1036,9 @@ class RelayDeck:
         compact = height is not None and (height < 42 or width < 78) and not extra
         path = self._path(now, width, compact=compact, serving=serving)
         selection = self._selection_line(serving.models, compact=compact)
-        footer = Text(self.notice or self._actions(serving, compact=compact, now=now), style='yellow' if self.notice else 'dim',
-                      no_wrap=compact, overflow='ellipsis' if compact else 'fold')
+        hint = Text(self.notice or self._actions(serving, compact=compact, now=now), style='yellow' if self.notice else 'dim',
+                    no_wrap=compact, overflow='ellipsis' if compact else 'fold')
+        footer = Group(hint,self._legend(width))
         if compact:
             return Group(title, path, selection, self._monitor(width, now, min(height, 31)), footer)
         return Group(title, path, selection, self._monitor(width, now, height),
@@ -972,6 +1058,8 @@ class RelayDeck:
                 label = f'{free:.2f} GiB free · ' + label
             values = project_series(self.history,metric, 2*trace_width, now, mode=self.graph_mode, connect=True)
             table.add_row(metric.upper(), Text(label,no_wrap=True,overflow="ellipsis"), next(ruled_trace(values,1,COLORS[metric])))
+        if height is not None and height<=21:
+            return table
         return heading('02 / HOST · G expand', Group(table, self._graph_axis(now)))
 
     def _graph_axis(self, now):
@@ -983,7 +1071,9 @@ class RelayDeck:
         metrics = (self.graph_metric,) if self.graph_metric else ('cpu','gpu','ram','vram')
         rows = max(1,min(80,(height-3)//len(metrics)-2))
         cols = max(4,width-5)
-        content = [Text('HOST MONITOR   G return   Z zoom   1–4 isolate   0 all   T '+self.graph_mode, style='bold cyan',no_wrap=True,overflow='ellipsis')]
+        content = [Text('G return  Z zoom  1–4 solo  0 all  ? keys' if width<72 else
+                        'HOST MONITOR   G return   Z zoom   1–4 isolate   0 all   T '+self.graph_mode+'   ? keys',
+                        style='bold cyan',no_wrap=True,overflow='ellipsis')]
         for metric in metrics:
             label = _chart_label(self,metric,now)
             content.append(Text(f'{metric.upper()}   {label}',style='bold '+COLORS[metric],no_wrap=True))
@@ -1097,6 +1187,10 @@ def show(deck, lifecycle, console, snapshot=False):
                 dirty = True
             key = keys.read()
             dirty = dirty or key is not None
+            if (deck.show_keys or deck.context_input is not None or key=='?') and key not in (None,'q','quit'):
+                deck.key(key)
+                key = None  # The editor owns Enter/Esc, never pass them to a load or detach.
+                painted = 0
             if key in ('q','escape','quit'):
                 return
             if deck.graph_focus and key not in ('g','z','t','0','1','2','3','4'):

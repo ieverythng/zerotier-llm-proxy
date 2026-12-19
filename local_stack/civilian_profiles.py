@@ -186,7 +186,8 @@ def deployment_key(configuration_id, deployment):
 
 
 CLASSIC_PRESET = 'inkling-classic-150k'
-CLASSIC_CONTEXTS = (150016, 200192)
+CLASSIC_CONTEXTS = (150016, 175104, 200192)
+V31_CONTEXTS = range(100096, 150016 + 1, 256)
 
 
 def classic_contexts(preset_id, config):
@@ -196,6 +197,17 @@ def classic_contexts(preset_id, config):
             and config.get('decoding') == {} and config.get('runtime_settings') == {}):
         return CLASSIC_CONTEXTS
     return ()
+
+
+def editable_contexts(preset_id, config):
+    # Stock recipes only. The runtime still validates the installed registry
+    # and applies its independent placement/resource gates at load time.
+    if (preset_id == 'inkling-long' and config.get('registered_model_ref') == 'inkling2-mini-v31'
+            and config.get('backend_kind') == 'llama.cpp' and config.get('vision_mode') == 'cpu'
+            and config.get('context_positions') == 150016 and config.get('output_ceiling') == 10000
+            and config.get('decoding') == {} and config.get('runtime_settings') == {}):
+        return V31_CONTEXTS
+    return classic_contexts(preset_id,config)
 
 
 def preview(catalog, profile_id, preset_id=None, *, repository=None, deployment=None, observations=(), context=None):
@@ -220,8 +232,8 @@ def preview(catalog, profile_id, preset_id=None, *, repository=None, deployment=
     if selected not in profile['preset_ids']:fail('preset not in profile')
     requested = configs[selected]
     if context is not None:
-        if type(context) is not int or context not in classic_contexts(selected, requested):
-            fail('Unsupported Classic context selection')
+        if type(context) is not int or context not in editable_contexts(selected, requested):
+            fail('Unsupported context for this model')
         requested = {**requested, 'context_positions': context}
     cid=digest('configuration',requested)
     key=deployment_key(cid,deployment) if deployment is not None else None
