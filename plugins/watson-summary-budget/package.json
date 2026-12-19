@@ -1,0 +1,11 @@
+{
+  "name": "@local/watson-summary-budget",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Fit DSH compaction summaries to Watson Inkling's verified output budget, including existing sessions.",
+  "exports": { ".": "./index.mjs" },
+  "files": ["index.mjs", "cordis.patch.yml", "README.md"],
+  "engines": { "dsh": "0.3.0-rc.4" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

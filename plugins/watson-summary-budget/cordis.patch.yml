@@ -1,0 +1,3 @@
+- insert:
+    - id: watson-summary-budget
+      name: '@local/watson-summary-budget'

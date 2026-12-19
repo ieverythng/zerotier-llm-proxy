@@ -1,0 +1,10 @@
+{
+  "name": "@local/watson-unbound-model-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Operator-invoked DSH rc.4 model-list append and guarded inverse; no load hook.",
+  "engines": { "dsh": "0.3.0-rc.4", "node": ">=20" },
+  "exports": { ".": "./index.mjs" },
+  "files": ["index.mjs", "README.md"]
+}
