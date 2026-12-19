@@ -1,10 +1,7 @@
 """Metadata telemetry tests; no real backend, GPU, services or credentials."""
-import io
 import json
 import os
-import threading
 import unittest
-from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from local_stack.request_flow import ContentPresenceProbe, OwnedBackendMetrics, RequestFlow, parse_backend_metrics
@@ -202,6 +199,15 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(request.full_url, 'http://127.0.0.1:18081/metrics')
         self.assertEqual(self.opener.open.call_args.kwargs['timeout'], .4)
         self.assertEqual(request.get_header('Authorization'), 'Bearer PRIVATE_KEY')
+
+    def test_partial_worker_metadata_never_interrupts_transport_or_claims_a_match(self):
+        original=self.sampler.resident_epoch(self.record)
+        self.assertEqual(original,self.sampler._epoch(self.sampler._owned()))
+        self.assertNotEqual(original,self.sampler.resident_epoch(dict(self.record,pid=44)))
+        for field in ('pid','identity','model','context','ready'):
+            row=self.record.copy();row.pop(field)
+            self.assertIsNone(self.sampler.resident_epoch(row))
+        self.assertIsNone(self.sampler.resident_epoch(dict(self.record,identity=object())))
 
     def test_failed_or_stale_metric_does_not_report_processing(self):
         self.refresh()

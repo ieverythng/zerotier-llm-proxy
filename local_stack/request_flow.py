@@ -196,9 +196,15 @@ class OwnedBackendMetrics:
 
     @classmethod
     def resident_epoch(cls, row):
-        if not isinstance(row, dict) or row.get('ready') is not True:
+        # Optional telemetry must never prevent an inference on an older
+        # runtime that does not supply a complete worker identity.
+        fields = ('pid','identity','model','context')
+        if not isinstance(row, dict) or row.get('ready') is not True or not all(row.get(k) for k in fields):
             return None
-        return cls._epoch({k:row[k] for k in ('pid','identity','model','context')})
+        try:
+            return cls._epoch({k:row[k] for k in fields})
+        except (TypeError, ValueError):
+            return None
 
     def maybe_refresh(self):
         owned = self._owned()

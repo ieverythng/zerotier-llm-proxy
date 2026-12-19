@@ -658,7 +658,12 @@ class RelayDeck:
                 return Group(banner)  # No actual hops; the selected preset stays visible separately.
             brief = []
             for route in routes:
-                for line in route.renderables:
+                lines = route.renderables
+                if terse and len(routes)>1:
+                    # Two owners at 40×16 leave one row each. Prefer gateway
+                    # activity over the static route when we have both.
+                    lines = lines[-1:] if flow and lines[0].plain.startswith('[Gateway') else lines[:1]
+                for line in lines:
                     brief.append(Text(line.plain.replace('\n↳ ', ' → '), style=line.style,
                                       no_wrap=True, overflow='ellipsis'))
             return Group(banner, *brief)
