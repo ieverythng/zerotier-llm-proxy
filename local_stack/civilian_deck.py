@@ -1071,7 +1071,7 @@ class RelayDeck:
         metrics = (self.graph_metric,) if self.graph_metric else ('cpu','gpu','ram','vram')
         rows = max(1,min(80,(height-3)//len(metrics)-2))
         cols = max(4,width-5)
-        content = [Text('G return  Z zoom  1–4 solo  0 all  ? keys' if width<72 else
+        content = [Text(f'G return Z zoom 1–4/0 T {self.graph_mode} ? keys' if width<72 else
                         'HOST MONITOR   G return   Z zoom   1–4 isolate   0 all   T '+self.graph_mode+'   ? keys',
                         style='bold cyan',no_wrap=True,overflow='ellipsis')]
         for metric in metrics:
